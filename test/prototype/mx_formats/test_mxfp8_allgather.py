@@ -1,16 +1,34 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# This source code is licensed under the BSD 3-Clause license found in the
+# LICENSE file in the root directory of this source tree.
+
 import torch
 import torch.distributed as dist
 
 from torchao.prototype.mx_formats.mx_tensor import MXTensor
-from torchao.utils import is_sm_at_least_90
+
+# --- Neuron (trn3) enablement ------------------------------------------------
+# Widen the CUDA-only gates so these cases also run on a Neuron device. On trn3
+# "neuron" is the registered torch.distributed backend; nccl is unavailable.
+# CUDA behaviour is unchanged -- every branch falls back to its original value.
+from torchao.testing.utils import MX_DEVICE, MX_DIST_BACKEND
+from torchao.utils import is_sm_at_least_90, is_trn3
+
+if is_trn3():
+    torch.compiler.set_default_backend("neuron")
+# ---------------------------------------------------------------------------
 
 
 def setup_distributed():
-    dist.init_process_group("nccl")
+    dist.init_process_group(MX_DIST_BACKEND)
     # seed must be the same in all processes
     torch.manual_seed(42)
     local_rank = torch.distributed.get_rank()
-    torch.cuda.set_device(local_rank)
+    torch.get_device_module(MX_DEVICE).set_device(local_rank)
     return local_rank
 
 
@@ -95,11 +113,18 @@ def _test_allgather(local_rank):
 if __name__ == "__main__":
     local_rank = setup_distributed()
 
-    assert is_sm_at_least_90() == True, "SM must be > 9.0"
+    assert is_sm_at_least_90() or is_trn3(), "needs SM90+ CUDA or a Neuron trn3 device"
 
+    # Report the outcome explicitly: the script previously printed nothing on
+    # success, so a pass was indistinguishable from an early exit or a skip.
     try:
         _test_allgather(local_rank)
+        outcome = "PASS  _test_allgather"
     except Exception as e:
-        raise e
+        outcome = f"FAIL  _test_allgather  -- {type(e).__name__}: {e}"
 
+    print(f"[rank {local_rank}] {outcome}")
     torch.distributed.destroy_process_group()
+
+    if outcome.startswith("FAIL"):
+        raise SystemExit(1)

@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -9,13 +11,25 @@ import torch
 import torch.nn.functional as F
 
 from torchao.quantization.utils import compute_error
-from torchao.utils import is_sm_at_least_100
+from torchao.testing.utils import MX_DEVICE, skip_if_no_mx_gemm
+from torchao.utils import is_sm_at_least_100, is_trn3
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required", allow_module_level=True)
+if not (torch.cuda.is_available() or is_trn3()):
+    pytest.skip("CUDA or Neuron device required", allow_module_level=True)
 
 from torchao.prototype.moe_training.mxfp8_linear import MXFP8Linear
 from torchao.quantization.quantize_.common.kernel_preference import KernelPreference
+
+# Non-emulated MXFP8 kernels need SM100 on CUDA; on Neuron trn3 the trn3-gated ops
+# in kernels.py stand in for them.
+
+
+def _gate_auto(kernel_preference):
+    """Gate the AUTO cases: skip off SM100 CUDA."""
+    if kernel_preference != KernelPreference.AUTO or is_trn3():
+        return
+    if not is_sm_at_least_100():
+        pytest.skip("Non-emulated MXFP8 kernels require CUDA SM100+")
 
 
 def _build_linear_pair(
@@ -26,13 +40,13 @@ def _build_linear_pair(
     wgrad_with_hp: bool,
 ):
     ref = torch.nn.Linear(
-        in_features, out_features, bias=bias, device="cuda", dtype=torch.bfloat16
+        in_features, out_features, bias=bias, device=MX_DEVICE, dtype=torch.bfloat16
     )
     mxfp8 = MXFP8Linear(
         in_features,
         out_features,
         bias=bias,
-        device="cuda",
+        device=MX_DEVICE,
         dtype=torch.bfloat16,
         kernel_preference=kernel_preference,
         wgrad_with_hp=wgrad_with_hp,
@@ -45,22 +59,21 @@ def _build_linear_pair(
     return ref, mxfp8
 
 
-@pytest.mark.skipif(
-    not is_sm_at_least_100(), reason="Real MXFP8 kernels require SM100+"
-)
+@skip_if_no_mx_gemm
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("wgrad_with_hp", [False, True])
 @pytest.mark.parametrize(
     "kernel_preference", [KernelPreference.EMULATED, KernelPreference.AUTO]
 )
 def test_mxfp8_linear_fwd_bwd_sqnr(bias, wgrad_with_hp, kernel_preference):
-    if kernel_preference == KernelPreference.AUTO and not is_sm_at_least_100():
-        pytest.skip("Real MXFP8 kernels require SM100+")
+    _gate_auto(kernel_preference)
 
     M, K, N = 1024, 1024, 2048
     ref, mxfp8 = _build_linear_pair(K, N, bias, kernel_preference, wgrad_with_hp)
 
-    x_ref = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    x_ref = torch.randn(
+        M, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True
+    )
     x_mxfp8 = x_ref.clone().detach().requires_grad_(True)
 
     out_ref = ref(x_ref)
@@ -106,8 +119,7 @@ def test_mxfp8_linear_noncontiguous_grad_output(kernel_preference):
     in the dim0 MXFP8 cast (``MXTensor.to_mx`` / ``triton_to_mxfp8_dim0``) and
     crashed the backward pass.
     """
-    if kernel_preference == KernelPreference.AUTO and not is_sm_at_least_100():
-        pytest.skip("Real MXFP8 kernels require SM100+")
+    _gate_auto(kernel_preference)
 
     M, K, N = 256, 512, 1024
     ref, mxfp8 = _build_linear_pair(
@@ -118,12 +130,14 @@ def test_mxfp8_linear_noncontiguous_grad_output(kernel_preference):
         wgrad_with_hp=False,
     )
 
-    x_ref = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    x_ref = torch.randn(
+        M, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True
+    )
     x_mxfp8 = x_ref.clone().detach().requires_grad_(True)
 
     # A non-contiguous (M, N) upstream gradient: materialize (N, M) then
     # transpose so the view handed to backward is strided.
-    grad_output = torch.randn(N, M, dtype=torch.bfloat16, device="cuda").t()
+    grad_output = torch.randn(N, M, dtype=torch.bfloat16, device=MX_DEVICE).t()
     assert not grad_output.is_contiguous()
 
     ref(x_ref).backward(grad_output)
@@ -146,7 +160,7 @@ def test_mxfp8_linear_3d_input():
         wgrad_with_hp=False,
     )
 
-    x = torch.randn(4, 128, K, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(4, 128, K, dtype=torch.bfloat16, device=MX_DEVICE)
     out_ref = ref(x)
     out_mxfp8 = mxfp8(x)
 

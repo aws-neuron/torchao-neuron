@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -46,6 +48,15 @@ class KernelPreference(str, Enum):
     Full NVFP4 training recipe: RHT on forward activations,
     stochastic rounding + RHT on backward gradients.
     Requires bfloat16 input; M, K, N all divisible by 128.
+    """
+
+    NEURON = "neuron"
+    """Use AWS Neuron (Trainium) custom ops for MXFP8 quantization and matmul.
+    A fork-only preference with no in-tree kernel: the quantize and gemm ops
+    (``aten::quantize_mx``, ``neuron::fused_quantize_mx_scaled_mm``, and the
+    ``aten::_scaled_mm`` Neuron routing) are registered by NeuronTorchAO in
+    ``torchao.prototype.mx_formats.kernels`` (trn3-gated). Requires
+    block_size == 32 and fp8 element dtypes.
     """
 
 

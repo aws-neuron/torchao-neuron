@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 import functools
@@ -30,6 +32,7 @@ __all__ = [
     "TorchAOBaseTensor",
     "is_cuda_version_at_least",
     "is_MI300",
+    "is_trn3",
     "is_sm_at_least_89",
     "is_sm_at_least_90",
     "is_sm_at_least_100",
@@ -1129,6 +1132,17 @@ def is_Navi4():
         if "gfx1200" or "gfx1201" in archName:
             return True
     return False
+
+
+def is_trn3() -> bool:
+    """Check if we are running on an AWS Trainium trn3 device.
+    """
+    try:
+        from torch_neuronx.utils import get_platform_target
+
+        return get_platform_target().startswith("trn3")
+    except Exception:
+        return False
 
 
 def is_sm_version(major: int, minor: int) -> bool:

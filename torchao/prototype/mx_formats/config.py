@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +22,9 @@ class MXFP8Dim0CastKernelChoice(Enum):
 
     TRITON = "triton"
     TORCH = "torch"
+    NEURON_MLIR = "neuron_mlir"
+    # Neuron NKI quantize kernel: for 2D bf16 input, byte-identical to NEURON_MLIR.
+    NEURON_NKI = "neuron_nki"
 
 
 class MXFP8Dim1CastKernelChoice(Enum):
@@ -31,6 +36,30 @@ class MXFP8Dim1CastKernelChoice(Enum):
     CUDA = "cuda"
     TORCH = "torch"
     CUTEDSL = "cutedsl"
+    NEURON_MLIR = "neuron_mlir"
+    # Neuron NKI quantize kernel: for 2D bf16 input, byte-identical to NEURON_MLIR.
+    NEURON_NKI = "neuron_nki"
+
+
+# Default (dim0, dim1) cast kernel choices for KernelPreference.AUTO, keyed by
+# device type. A backend registers its entry here instead of the AUTO resolution
+# sites hardcoding one device's kernels; devices without an entry fall back to the
+# "cuda" defaults. The Neuron (trn3) entry is registered by the trn3-gated block in
+# kernels.py, so it is only present where those ops actually exist.
+MXFP8_AUTO_CAST_KERNEL_CHOICES: dict[
+    str, tuple["MXFP8Dim0CastKernelChoice", "MXFP8Dim1CastKernelChoice"]
+] = {
+    "cuda": (MXFP8Dim0CastKernelChoice.TRITON, MXFP8Dim1CastKernelChoice.CUDA),
+}
+
+
+def mxfp8_auto_cast_kernel_choices(
+    device: torch.device,
+) -> tuple["MXFP8Dim0CastKernelChoice", "MXFP8Dim1CastKernelChoice"]:
+    """The (dim0, dim1) cast kernel choices KernelPreference.AUTO should use on ``device``."""
+    return MXFP8_AUTO_CAST_KERNEL_CHOICES.get(
+        device.type, MXFP8_AUTO_CAST_KERNEL_CHOICES["cuda"]
+    )
 
 
 # register as pytree constant so we can use dynamo nonstrict trace in torchao.prototype.moe_training.ep
@@ -81,6 +110,15 @@ def _validate_elem_dtype(elem_dtype: torch.dtype) -> None:
 def _validate_kernel_preference(kernel_preference, block_size, elem_dtype):
     if kernel_preference == KernelPreference.AUTO:
         if elem_dtype in (torch.float8_e4m3fn, torch.float4_e2m1fn_x2):
+            assert block_size == 32, f"block_size must be 32, got {block_size}"
+        else:
+            raise AssertionError(
+                f"unsupported {kernel_preference=}, {block_size=}, {elem_dtype=}"
+            )
+    elif kernel_preference == KernelPreference.NEURON:
+        # Neuron MXFP8 (torch_neuronx custom ops) supports fp8 dtypes at
+        # block_size 32 only.
+        if elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             assert block_size == 32, f"block_size must be 32, got {block_size}"
         else:
             raise AssertionError(

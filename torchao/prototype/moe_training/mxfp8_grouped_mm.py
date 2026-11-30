@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -27,6 +29,7 @@ from torchao.prototype.moe_training.utils import (
 from torchao.prototype.mx_formats.config import (
     MXFP8Dim1CastKernelChoice,
     ScaleCalculationMode,
+    mxfp8_auto_cast_kernel_choices,
 )
 from torchao.prototype.mx_formats.kernels import (
     _mxfp8_cuda_kernels_available as _mxfp8_cuda_kernels_available_mx,
@@ -753,7 +756,7 @@ def _compute_wgrad_sm100(
         elem_dtype=torch.float8_e4m3fn,
         hp_dtype=grad_output.dtype,
         kernel_preference=KernelPreference.AUTO,
-        cast_kernel_choice=MXFP8Dim1CastKernelChoice.CUDA,
+        cast_kernel_choice=mxfp8_auto_cast_kernel_choices(grad_output.device)[1],
         scale_calculation_mode=scale_calculation_mode,
     )
     grad_output_t_data = grad_output_t_mx.qdata
@@ -765,7 +768,7 @@ def _compute_wgrad_sm100(
         elem_dtype=torch.float8_e4m3fn,
         hp_dtype=input_act.dtype,
         kernel_preference=KernelPreference.AUTO,
-        cast_kernel_choice=MXFP8Dim1CastKernelChoice.CUDA,
+        cast_kernel_choice=mxfp8_auto_cast_kernel_choices(input_act.device)[1],
         scale_calculation_mode=scale_calculation_mode,
     )
     input_act_t_data = input_act_t_mx.qdata
@@ -937,7 +940,7 @@ def _to_mxfp8_dim1_3d(
         elem_dtype=torch.float8_e4m3fn,
         hp_dtype=B_reshaped.dtype,
         kernel_preference=KernelPreference.AUTO,  # Not used
-        cast_kernel_choice=MXFP8Dim1CastKernelChoice.CUDA,
+        cast_kernel_choice=mxfp8_auto_cast_kernel_choices(B_reshaped.device)[1],
         scale_calculation_mode=scaling_mode,
     )
     B_data = B_t_mx.qdata.t()  # (K, E*N) -> (E*N, K)
