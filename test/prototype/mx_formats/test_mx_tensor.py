@@ -61,7 +61,7 @@ def _xfail_on_trn3(request, elem_dtype, fp8_reason=None):
         request.applymarker(pytest.mark.xfail(reason=fp8_reason))
 
 
-_NAN_SCALE_REASON = "Neuron amax/amin/max/min drop NaN, so a NaN block gets a finite scale (kaena-32949)"
+_NAN_SCALE_REASON = "Neuron amax/amin/max/min drop NaN, so a NaN block gets a finite scale"
 
 
 @pytest.fixture(autouse=True)
