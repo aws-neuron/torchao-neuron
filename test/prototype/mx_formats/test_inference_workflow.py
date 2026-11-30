@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
@@ -21,11 +23,27 @@ from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
 from torchao.quantization import quantize_
 from torchao.quantization.quantize_.common import KernelPreference
 from torchao.quantization.utils import compute_error
-from torchao.testing.utils import TorchAOIntegrationTestCase, skip_if_rocm
+from torchao.testing.utils import (
+    MX_DEVICE,
+    TorchAOIntegrationTestCase,
+    skip_if_no_mx_device,
+    skip_if_rocm,
+)
 from torchao.utils import (
     is_sm_at_least_89,
     is_sm_at_least_100,
+    is_trn3,
 )
+
+# Only ``test_inference_workflow_mx`` is enabled on Neuron. The NVFP4 tests gate on
+# CUDA capability inline rather than in a decorator, so widening their device gate
+# would run them on a device with no NVFP4 support.
+
+# torch.compile's default backend (inductor) has no Neuron codegen. Without this, the
+# compile cases pass or fail depending on whether test_mx_tensor.py, which sets it,
+# is collected in the same session.
+if is_trn3():
+    torch.compiler.set_default_backend("neuron")
 
 torch.manual_seed(2)
 
@@ -57,7 +75,7 @@ def cuda_kernel_profiler(kernel_pattern):
     result["found"] = any(kernel_pattern in name for name in kernel_names)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@skip_if_no_mx_device
 @pytest.mark.parametrize("elem_dtype", [torch.float8_e4m3fn, torch.float4_e2m1fn_x2])
 @pytest.mark.parametrize("bias", [True, False])
 @pytest.mark.parametrize("compile", [True, False])
@@ -69,6 +87,7 @@ def cuda_kernel_profiler(kernel_pattern):
     "ROCm float4 gemm require gfx950"
 )  # TODO(future): deploy gfx950 in ROCM CI
 def test_inference_workflow_mx(
+    request,
     elem_dtype,
     bias: bool,
     compile: bool,
@@ -82,18 +101,34 @@ def test_inference_workflow_mx(
     # TODO(future): figure out why these CUDA capability conditions are not properly
     # applied when inside `pytest.mark.skipif` for this test
     if elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        if not is_sm_at_least_89():
+        if is_trn3():
+            if not emulate:
+                request.node.add_marker(
+                    pytest.mark.xfail(
+                        reason="K=32 < 128 is not supported by the Neuron MXFP8 gemm",
+                        strict=False,
+                    )
+                )
+        elif not is_sm_at_least_89():
             pytest.skip("CUDA capability >= 8.9 required for float8 in triton")
         elif not is_sm_at_least_100() and not emulate:
             pytest.skip("CUDA capability >= 10.0 required for mxfp8 gemm")
     elif elem_dtype == torch.float4_e2m1fn_x2:
-        if not is_sm_at_least_100() and not emulate:
+        if is_trn3():
+            if not emulate or compile:
+                request.node.add_marker(
+                    pytest.mark.xfail(
+                        reason="FP4 MX gemm and compiled FP4 casts are not supported on Neuron",
+                        strict=False,
+                    )
+                )
+        elif not is_sm_at_least_100() and not emulate:
             pytest.skip("CUDA capability >= 10.0 required for mxfp4 gemm")
         elif compile:
             # TODO(future PR): investigate and fix this
             pytest.skip("mxfp4 + compile currently does not work, low SQNR")
 
-    m = nn.Linear(32, 128, bias=bias, dtype=torch.bfloat16, device="cuda")
+    m = nn.Linear(32, 128, bias=bias, dtype=torch.bfloat16, device=MX_DEVICE)
     m_mx = copy.deepcopy(m)
 
     if emulate:
@@ -109,7 +144,7 @@ def test_inference_workflow_mx(
     if compile:
         m_mx = torch.compile(m_mx, fullgraph=True)
 
-    x = torch.randn(128, 32, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(128, 32, device=MX_DEVICE, dtype=torch.bfloat16)
     if x_rank == 3:
         x = x.unsqueeze(0)
 

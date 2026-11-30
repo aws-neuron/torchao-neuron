@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
@@ -18,19 +20,21 @@ from torchao.prototype.mx_formats.inference_workflow import (
 )
 from torchao.quantization import quantize_
 from torchao.quantization.quantize_.common import KernelPreference
-from torchao.utils import is_sm_at_least_100
+from torchao.testing.utils import MX_DEVICE, skip_if_no_mx_gemm
+from torchao.utils import is_trn3
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.skipif(not is_sm_at_least_100(), reason="needs CUDA capability 10.0+")
+@skip_if_no_mx_gemm
 @pytest.mark.parametrize("recipe_name", ["mxfp8", "nvfp4"])
 def test_serialization(recipe_name):
     """
     Ensure that only `import torchao.prototype.mx_formats` is needed to load MX
     and NV checkpoints.
     """
+    if is_trn3() and recipe_name == "nvfp4":
+        pytest.skip("NVFP4 has no Neuron implementation")
 
-    m = nn.Linear(32, 128, bias=False, dtype=torch.bfloat16, device="cuda")
+    m = nn.Linear(32, 128, bias=False, dtype=torch.bfloat16, device=MX_DEVICE)
     fname = None
     with tempfile.NamedTemporaryFile(delete=False, mode="w") as f:
         if recipe_name == "mxfp8":
@@ -52,10 +56,13 @@ def test_serialization(recipe_name):
 
     assert fname is not None
 
+    # This process holds the Neuron runtime, so the child cannot also open it. Load
+    # to CPU there; the test is about which imports the load needs, not the device.
+    map_location = ", map_location='cpu'" if is_trn3() else ""
     code = f"""
 import torch
 import torchao.prototype.mx_formats
-_ = torch.load('{fname}', weights_only=True)
+_ = torch.load('{fname}', weights_only=True{map_location})
     """
 
     subprocess_out = subprocess.run(["python"], input=code, text=True)

@@ -1,12 +1,15 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 import copy
 import functools
 import unittest
 
+import pytest
 import torch
 from torch.distributed._tensor import DeviceMesh, DTensor, Replicate, Shard
 from torch.testing._internal import common_utils
@@ -26,6 +29,8 @@ from torchao.utils import (
     DummyModule,
     get_compute_capability,
     get_current_accelerator_device,
+    is_sm_at_least_100,
+    is_trn3,
 )
 
 """
@@ -174,6 +179,36 @@ def skip_if_no_cuda():
 
     return decorator
 
+
+# ---------------------------------------------------------------------------
+# The MX suites run on whichever accelerator is present: CUDA, or a Neuron trn3 device
+# where the trn3-gated ops in prototype/mx_formats/kernels.py stand in for the CUDA
+# kernels. 
+# ---------------------------------------------------------------------------
+
+
+def mx_device_available() -> bool:
+    """An accelerator that can hold MX tensors is present."""
+    return is_trn3() or torch.cuda.is_available()
+
+
+def mx_gemm_available() -> bool:
+    """An accelerator that can run the MX gemm is present (SM100+ on CUDA)."""
+    return is_trn3() or (torch.cuda.is_available() and is_sm_at_least_100())
+
+
+#: Device the MX suites allocate on.
+MX_DEVICE = "neuron" if is_trn3() else "cuda"
+
+#: Distributed backend matching MX_DEVICE.
+MX_DIST_BACKEND = "neuron" if is_trn3() else "nccl"
+
+skip_if_no_mx_device = pytest.mark.skipif(
+    not mx_device_available(), reason="no CUDA or Neuron device"
+)
+skip_if_no_mx_gemm = pytest.mark.skipif(
+    not mx_gemm_available(), reason="needs SM100 CUDA or a Neuron trn3 device"
+)
 
 # copied from https://github.com/pytorch/pytorch/blob/941d094dd1b507dacf06ddc6ed3485a9537e09b7/test/inductor/test_torchinductor.py#L11389
 def copy_tests(my_cls, other_cls, suffix, test_failures=None, xfail_prop=None):  # noqa: B902

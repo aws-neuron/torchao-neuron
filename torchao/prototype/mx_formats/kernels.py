@@ -1,16 +1,20 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import functools
 import importlib
 import logging
+import os
 from typing import Optional, Tuple
 
 import numpy as np
 import torch
-from torch.distributed.tensor import Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 from torch.utils._triton import has_triton
 
@@ -18,13 +22,19 @@ from torchao.prototype.custom_fp_utils import (
     _f32_to_floatx_unpacked,
     _floatx_unpacked_to_f32,
 )
-from torchao.prototype.mx_formats.config import ScaleCalculationMode
+from torchao.prototype.mx_formats.config import (
+    MXFP8_AUTO_CAST_KERNEL_CHOICES,
+    MXFP8Dim0CastKernelChoice,
+    MXFP8Dim1CastKernelChoice,
+    ScaleCalculationMode,
+)
 from torchao.utils import (
     is_cuda_version_at_least,
     is_MI350,
     is_mslk_version_at_least,
     is_ROCM,
     is_sm_at_least_100,
+    is_trn3,
 )
 
 logger = logging.getLogger(__name__)
@@ -1331,3 +1341,1382 @@ def _(m_sizes, x, global_scale):
     xq = x.new_empty(M, K // 2, dtype=torch.float4_e2m1fn_x2)
     scale = x.new_empty(padded_total_M_ub, padded_cols, dtype=torch.float8_e4m3fn)
     return xq, scale
+
+
+# =============================================================================
+# Neuron (AWS Trainium trn3) MXFP8 custom ops
+# =============================================================================
+# quantize_mx and (fused_)quantize_mx_scaled_mm lower through the neuron graph
+# compiler via torch_neuronx's generic MLIR framework (Operation + TorchMlirOpImpl).
+# Gated on a Neuron device; registers nothing off-Neuron.
+
+_neuron_kernels_available = is_trn3()
+
+# Kernel-selecting env vars of the removed env-driven Neuron path. Not
+# NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE: torchao no longer reads it, but it is a
+# torch_neuronx / nkilib setting (torch_neuronx sets it itself for host collectives).
+_REMOVED_NEURON_MXFP8_ENV_VARS = (
+    "MXLINEAR_FUSED_NKI",
+    "MXLINEAR_FUSED_MODE",
+    "MXFP8_NKI_FUSED_BWD",
+    "MXFP8_NKI_1X32",
+    "MXFP8_NKI_FAST_DMA_TRANSPOSE",
+    "MXFP8_NKI_SPILL_RELOAD",
+)
+
+
+def _check_no_removed_neuron_mxfp8_env_vars() -> None:
+    # Raise rather than ignore: a run that sets these expects a kernel it no longer gets.
+    found = sorted(n for n in _REMOVED_NEURON_MXFP8_ENV_VARS if n in os.environ)
+    if found:
+        raise RuntimeError(
+            f"{', '.join(found)} no longer select the Neuron MXFP8 kernel; unset them. "
+            "Select it with torchao.prototype.mx_formats.neuron_mxfp8."
+            "NeuronMXFP8BackendOptions (e.g. torchtitan MXFP8LinearConverter "
+            "backend_options); MXFP8Linear(kernel_preference=NEURON) uses its defaults."
+        )
+
+
+if _neuron_kernels_available:
+    _check_no_removed_neuron_mxfp8_env_vars()
+
+    import nki
+    from nki.compiler.frontend import TracerFrontend
+    from torch.distributed.tensor._op_schema import OpSchema, OpSpec, OpStrategy
+    from torch.distributed.tensor._ops import (
+        generate_redistribute_costs,
+        register_op_strategy,
+    )
+    from torch.distributed.tensor._ops._einsum_strategy import gen_einsum_strategies
+    from torch.distributed.tensor._ops.utils import is_tensor_shardable
+    from torch_neuronx.neuron_dynamo_backend.decompositions import (
+        neuron_decompositions,
+        register_decomposition,
+    )
+    from torch_neuronx.nki_hop import wrap_nki
+    from torch_neuronx.python_ops.base import Operation
+    from torch_neuronx.python_ops.torch_mlir.op_impl import TorchMlirOpImpl
+
+    # MX dtype constants + fp8 c10::ScalarType map live in torchao (not
+    # torch_neuronx) so these ops import against pure mainline torch-neuronx.
+    from torchao.prototype.mx_formats._neuron_mx_dtypes import (
+        MX_BLOCK_SIZE,
+        SUPPORTED_MX_INPUT_DTYPES,
+        SUPPORTED_MXFP8_DTYPES,
+        torch_dtype_to_scalar_type,
+    )
+
+    # -- aten::_scaled_mm sharding ---------------------------------------------
+    # torch-neuronx implements MXFP8 aten::_scaled_mm (aten contract: mat2 [K, N], raw
+    # (M, K/32) / (N, K/32) scales). torch's single-dim strategy copies each operand's
+    # placement onto a 2D scale, which is wrong for the MX scale_b ([N, K/32] against a
+    # [K, N] mat2), and rejects bias. So MX calls (both scales e8m0) get the placements
+    # below, and every other _scaled_mm (tensorwise / rowwise fp8) keeps torch's.
+    def _is_mx_scaled_mm(args_meta) -> bool:
+        return all(
+            getattr(s, "dtype", None) == torch.float8_e8m0fnu for s in args_meta[2:4]
+        )
+
+    def _mx_scaled_mm_bias(args_meta, kwargs_meta):
+        return args_meta[4] if len(args_meta) > 4 else kwargs_meta.get("bias")
+
+    def _mx_scaled_mm_single_dim_strategy(op, args_meta, kwargs_meta):
+        has_bias = _mx_scaled_mm_bias(args_meta, kwargs_meta) is not None
+        R = Replicate()
+
+        # [out, mat1, mat2, scale_a, scale_b(, bias)]; all-Replicate is implied.
+        def strategy(out, m1, m2, sa, sb, b):
+            return [out, m1, m2, sa, sb] + ([b] if has_bias else [])
+
+        strategies = [
+            # Shard M: mat1 rows and scale_a rows.
+            strategy(Shard(0), Shard(0), R, Shard(0), R, R),
+            # Shard N: mat2 columns, scale_b rows, bias.
+            strategy(Shard(1), R, Shard(1), R, Shard(0), Shard(0)),
+        ]
+        # Shard K -> partial sum. The op adds the bias on every shard, so the reduced
+        # output would hold it mesh-size times.
+        if not has_bias:
+            strategies.append(strategy(Partial(), Shard(1), Shard(0), Shard(1), Shard(1), None))
+        return strategies
+
+    def _mx_scaled_mm_local_k_ok(input_specs) -> bool:
+        # torch-neuronx's MXFP8 _scaled_mm needs K >= 128 and K % 32 == 0 on each rank.
+        mat1 = input_specs[0]
+        k = mat1.shape[1]
+        for mesh_dim, p in enumerate(mat1.placements):
+            if p.is_shard(1):
+                k //= mat1.mesh.size(mesh_dim)
+        return k >= 128 and k % MX_BLOCK_SIZE == 0
+
+    def _wrap_scaled_mm_strategy():
+        # Checked against torch 2.14's ShardingPropagator, which consults
+        # op_single_dim_strategy_funcs before any register_sharding rule.
+        import dataclasses
+
+        from torch.distributed.tensor import DTensor
+
+        funcs = DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        op = torch.ops.aten._scaled_mm.default
+        torch_info = funcs[op]
+        if getattr(torch_info.func, "_torchao_mx", False):
+            return
+        torch_func, torch_filter = torch_info.func, torch_info.full_mesh_strategy_filter
+
+        def func(op, args_meta, kwargs_meta):
+            if _is_mx_scaled_mm(args_meta):
+                return _mx_scaled_mm_single_dim_strategy(op, args_meta, kwargs_meta)
+            return torch_func(op, args_meta, kwargs_meta)
+
+        def full_mesh_filter(mesh, op_schema, input_specs, output_specs):
+            if _is_mx_scaled_mm(op_schema.args_meta):
+                return _mx_scaled_mm_local_k_ok(input_specs)
+            return torch_filter is None or torch_filter(
+                mesh, op_schema, input_specs, output_specs
+            )
+
+        func._torchao_mx = True
+        funcs[op] = dataclasses.replace(
+            torch_info, func=func, full_mesh_strategy_filter=full_mesh_filter
+        )
+
+    _wrap_scaled_mm_strategy()
+
+    # -- aten::quantize_mx -----------------------------------------------------
+
+    def _quantize_mx_mlir(
+        input: torch.Tensor,
+        dim: int = -1,
+        block_size: int = 32,
+        dtype: torch.dtype = torch.float8_e4m3fn,
+        scale_calculation_mode: int = 0,
+    ):
+        """Invoke aten.quantize_mx for MLIR compilation.
+
+        The compiler (TorchToNeuron.cpp) matches the shipped ``AtenQuantizeMxOp``
+        (``torch.aten.quantize_mx``) with signature: (self, dim, block_size, dtype,
+        scale_calculation_mode) -> (output, scale)
+        """
+        # Map torch.dtype to its c10::ScalarType int for the op (the compiler's
+        # quantize_mx lowering reads the dtype as a ScalarType int). Use the
+        # torchao-local map in _neuron_mx_dtypes (kept in sync with
+        # c10/core/ScalarType.h) so this imports against mainline torch-neuronx
+        # without the tnx dtype_utils fp8 dependency; pass an int through as-is.
+        dtype_int = (
+            torch_dtype_to_scalar_type(dtype)
+            if isinstance(dtype, torch.dtype)
+            else dtype
+        )
+        return torch.ops.aten.quantize_mx(
+            input, dim, block_size, dtype_int, scale_calculation_mode
+        )
+
+    class QuantizeMXMLIRImpl(TorchMlirOpImpl):
+        """MLIR implementation for quantize_mx via aten.quantize_mx."""
+
+        def __init__(self):
+            super().__init__(
+                aten_op_name="aten::quantize_mx",
+                torch_fn=_quantize_mx_mlir,
+                output_params=None,
+                static_argnums=(1, 2, 3, 4),
+                static_argnames=(
+                    "dim",
+                    "block_size",
+                    "dtype",
+                    "scale_calculation_mode",
+                ),
+            )
+
+        @property
+        def priority(self) -> int:
+            return 1
+
+        def can_handle(
+            self,
+            input: torch.Tensor,
+            dim: int = -1,
+            block_size: int = 32,
+            dtype: torch.dtype = torch.float8_e4m3fn,
+            scale_calculation_mode: int = 0,
+        ) -> bool:
+            return (
+                input.device.type == "neuron"
+                and input.ndim == 2
+                # Last or second-to-last dim only; checked before input.shape[dim].
+                and dim in (-1, -2, input.ndim - 1, input.ndim - 2)
+                and input.dtype in SUPPORTED_MX_INPUT_DTYPES
+                and dtype in SUPPORTED_MXFP8_DTYPES
+                and block_size == MX_BLOCK_SIZE
+                and input.shape[dim] % block_size == 0
+                and scale_calculation_mode == 0
+            )
+
+    class QuantizeMXOp(Operation):
+        """MXFP8 quantization, lowered via the torch-mlir QuantizeMX custom call."""
+
+        @property
+        def op_name(self) -> str:
+            return "quantize_mx"
+
+        def _setup_implementations(self):
+            self._implementations.append(QuantizeMXMLIRImpl())
+
+    _quantize_mx_op = QuantizeMXOp()
+
+    def quantize_mx_neuron(
+        input: torch.Tensor,
+        dim: int = -1,
+        block_size: int = 32,
+        dtype: torch.dtype = torch.float8_e4m3fn,
+        scale_calculation_mode: int = 0,
+    ):
+        """Quantize a bf16 tensor to MXFP8, returning (data, scale)."""
+        return _quantize_mx_op(input, dim, block_size, dtype, scale_calculation_mode)
+
+    # TODO(mxfp8): migrate quantize_mx from aten:: to neuron:: -- it is not a real
+    # aten op; aten:: is temporary to reuse the shipped matcher. Cross-repo: the
+    # rename needs the compiler matcher change landed together.
+    @torch.library.custom_op("aten::quantize_mx", mutates_args=())
+    def quantize_mx(
+        input: torch.Tensor,
+        dim: int,
+        block_size: int,
+        dtype: torch.dtype,
+        scale_calculation_mode: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a bf16 tensor to MXFP8 format.
+
+        Args:
+            input: (F, K) bf16 tensor, K must be last dim
+            dim: quantization dim (block scaling axis; -1 = last)
+            block_size: MXFP8 block size (32)
+            dtype: target fp8 dtype (e.g. torch.float8_e4m3fn)
+            scale_calculation_mode: scale rounding mode (0 = RCEIL)
+
+        Returns:
+            (data, scale) as a 2-tuple (not a list -- the compiler expects a
+            2-result op): data [F, K], scale [F, K/block_size].
+        """
+        if input.ndim != 2:
+            raise ValueError(
+                f"quantize_mx expects a 2D (F, K) input, got a {input.ndim}D tensor "
+                f"with shape {tuple(input.shape)}."
+            )
+        # Checked before input.shape[dim] below so an out-of-range dim errors clearly.
+        if dim not in (-1, -2, input.ndim - 1, input.ndim - 2):
+            raise ValueError(
+                f"quantize_mx blocks along the last or second-to-last dim (dim=-1/-2 "
+                f"or {input.ndim - 1}/{input.ndim - 2}); got dim={dim}."
+            )
+        if input.dtype not in SUPPORTED_MX_INPUT_DTYPES:
+            raise ValueError(
+                f"quantize_mx input dtype must be one of {SUPPORTED_MX_INPUT_DTYPES} "
+                f"(bf16/f16 high-precision inputs); got {input.dtype}. fp32 is not "
+                f"supported and is not downcast implicitly."
+            )
+        if dtype not in SUPPORTED_MXFP8_DTYPES:
+            raise ValueError(
+                f"quantize_mx dtype must be one of {SUPPORTED_MXFP8_DTYPES} "
+                f"(the supported MXFP8 element dtypes), got {dtype}."
+            )
+        if block_size != MX_BLOCK_SIZE:
+            raise ValueError(
+                f"quantize_mx requires block_size == {MX_BLOCK_SIZE} (the MX block "
+                f"size the compiler/kernel support); got block_size={block_size}."
+            )
+        k = input.shape[dim]
+        if k % block_size != 0:
+            raise ValueError(
+                f"quantize_mx requires the quantization dim (size {k}) to be a "
+                f"multiple of block_size={block_size}; got {k} % {block_size} = "
+                f"{k % block_size}."
+            )
+
+        data, scale = quantize_mx_neuron(
+            input, dim, block_size, dtype, scale_calculation_mode
+        )
+        return data, scale
+
+    @quantize_mx.register_fake
+    def quantize_mx_fake(input, dim, block_size, dtype, scale_calculation_mode):
+        # Data keeps the input shape; the scale is blocked along `dim` (last or
+        # second-to-last), i.e. that dim divided by block_size. E.g. [F, K] gives
+        # scale [F, K/block] for dim=-1 and [F/block, K] for dim=-2.
+        scale_shape = list(input.shape)
+        scale_shape[dim] //= block_size
+        return (
+            torch.empty(tuple(input.shape), dtype=dtype, device=input.device),
+            torch.empty(
+                tuple(scale_shape), dtype=torch.float8_e8m0fnu, device=input.device
+            ),
+        )
+
+    @register_sharding(torch.ops.aten.quantize_mx.default)
+    def _quantize_mx_sharding(input, dim, block_size, dtype, scale_calculation_mode):
+        # data keeps the input layout and scale is blocked along `dim`, so both
+        # follow the input placement. Sharding the blocked dim needs whole blocks per
+        # rank; mesh.size() is the worst case over the mesh dims that could shard it.
+        non_tensor = [None, None, None, None]
+        blocked = dim % input.ndim
+        strategies = [([Replicate(), Replicate()], [Replicate(), *non_tensor])]
+        for d in (0, 1):
+            if d != blocked or input.shape[d] % (block_size * input.mesh.size()) == 0:
+                strategies.append(([Shard(d), Shard(d)], [Shard(d), *non_tensor]))
+        return strategies
+
+    # -- MXFP8 cast wrappers (mirror triton_to_mxfp8_dim0/dim1) ----------------
+    # Route the dim0/dim1 mxfp8 cast through the Neuron ``aten::quantize_mx`` op
+    # (via MXFP8Dim0/1CastKernelChoice.NEURON_MLIR), matching the triton wrappers'
+    # (data, scale) return contract. scale_calculation_mode is fixed at 0 to keep
+    # the op call semantics identical across every NEURON_MLIR cast-choice callsite.
+
+    def neuron_mlir_to_mxfp8_dim0(
+        x: torch.Tensor,
+        block_size: int = 32,
+        elem_dtype: torch.dtype = torch.float8_e4m3fn,
+        scaling_mode=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """dim0 cast: quantize along the last dim. Returns (data, scale)."""
+        data, scale = torch.ops.aten.quantize_mx(x, -1, block_size, elem_dtype, 0)
+        return data, scale
+
+    def neuron_mlir_to_mxfp8_dim1(
+        x: torch.Tensor,
+        block_size: int = 32,
+        elem_dtype: torch.dtype = torch.float8_e4m3fn,
+        scaling_mode=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """dim1 cast: quantize along dim -2. Returns (data, scale).
+
+        Matches the emulated/triton dim1 contract ``to_mx(a.t())`` + ``a_data.t()``:
+        data has x's shape with ``data.mT`` contiguous (column-major), and scale is
+        ``[K, M/block]``. The aten _scaled_mm contract needs that column-major data
+        for mat2. Quantizing ``x.mT`` along its last dim gives both directly.
+        """
+        data_t, scale = torch.ops.aten.quantize_mx(
+            x.mT.contiguous(), -1, block_size, elem_dtype, 0
+        )
+        return data_t.mT, scale
+
+    # The same casts through the NKI quantize kernel (MXFP8Dim0/1CastKernelChoice.NEURON_NKI).
+    # For 2D bf16 input it returns aten::quantize_mx's (data, scale) byte for byte in the
+    # logical layout, so the two choices are interchangeable there. The kernel takes 2D bf16
+    # only (it would round an fp32 input to bf16 first), so other inputs are rejected.
+
+    def _check_nki_cast_input(x: torch.Tensor, block_size: int) -> None:
+        if x.ndim != 2 or x.dtype != torch.bfloat16 or block_size != MX_BLOCK_SIZE:
+            raise ValueError(
+                f"the NEURON_NKI MXFP8 cast takes a 2D bf16 tensor with block_size "
+                f"{MX_BLOCK_SIZE}; got {x.ndim}D {x.dtype}, block_size {block_size}."
+            )
+
+    def neuron_nki_to_mxfp8_dim0(
+        x: torch.Tensor,
+        block_size: int = 32,
+        elem_dtype: torch.dtype = torch.float8_e4m3fn,
+        scaling_mode=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """dim0 cast: quantize along the last dim. Returns (data, scale)."""
+        _check_nki_cast_input(x, block_size)
+        data, scale = torch.ops.neuron.quantize_mx_nki(x, elem_dtype, False, True)
+        return data, scale
+
+    def neuron_nki_to_mxfp8_dim1(
+        x: torch.Tensor,
+        block_size: int = 32,
+        elem_dtype: torch.dtype = torch.float8_e4m3fn,
+        scaling_mode=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """dim1 cast: quantize along dim -2. Returns (data, scale), as neuron_mlir_to_mxfp8_dim1."""
+        _check_nki_cast_input(x, block_size)
+        data, scale = torch.ops.neuron.quantize_mx_nki(x, elem_dtype, True, True)
+        return data, scale.t()
+
+    # KernelPreference.AUTO on a Neuron device resolves to these casts. Registered
+    # here, inside the trn3 gate, so the entry only exists where aten::quantize_mx
+    # is actually registered -- off trn3 the AUTO lookup keeps the cuda defaults.
+    MXFP8_AUTO_CAST_KERNEL_CHOICES["neuron"] = (
+        MXFP8Dim0CastKernelChoice.NEURON_MLIR,
+        MXFP8Dim1CastKernelChoice.NEURON_MLIR,
+    )
+
+    # -- neuron::fused_quantize_mx_scaled_mm -----------------------------------
+
+    def _fused_quantize_mx_scaled_mm_mlir(
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        bias=None,
+        scale_result=None,
+        out_dtype=None,
+        fp8_dtype=torch.float8_e4m3fn,
+    ):
+        """Emit neuron::fused_quantize_mx_scaled_mm for MLIR compilation. The op
+        is bias-free, so bias is added after it."""
+        out = torch.ops.neuron.fused_quantize_mx_scaled_mm(
+            lhs, rhs, None, scale_result, out_dtype, fp8_dtype
+        )
+        return out + bias.to(out.dtype) if bias is not None else out
+
+    class FusedQuantizeMXScaledMMMLIRImpl(TorchMlirOpImpl):
+        """MLIR implementation for fused quantize MX scaled MM."""
+
+        def __init__(self):
+            super().__init__(
+                aten_op_name="neuron::fused_quantize_mx_scaled_mm",
+                torch_fn=_fused_quantize_mx_scaled_mm_mlir,
+                output_params=None,
+                static_argnums=(4, 5),
+                static_argnames=("out_dtype", "fp8_dtype"),
+            )
+
+        @property
+        def priority(self) -> int:
+            return 1
+
+        def can_handle(
+            self,
+            lhs: torch.Tensor,
+            rhs: torch.Tensor,
+            bias=None,
+            scale_result=None,
+            out_dtype=None,
+            fp8_dtype=torch.float8_e4m3fn,
+        ) -> bool:
+            return (
+                lhs.device.type == "neuron"
+                and rhs.device.type == "neuron"
+                and lhs.ndim == 2
+                and rhs.ndim == 2
+                and lhs.dtype in SUPPORTED_MX_INPUT_DTYPES
+                and rhs.dtype in SUPPORTED_MX_INPUT_DTYPES
+                and lhs.shape[1] == rhs.shape[1]
+                and lhs.shape[1] % MX_BLOCK_SIZE == 0
+                and fp8_dtype in SUPPORTED_MXFP8_DTYPES
+            )
+
+    class FusedQuantizeMXScaledMMOp(Operation):
+        """Fused MXFP8 quantize + scaled matmul, lowered via the torch-mlir
+        block_scaled_dot custom call."""
+
+        @property
+        def op_name(self) -> str:
+            return "fused_quantize_mx_scaled_mm"
+
+        def _setup_implementations(self):
+            self._implementations.append(FusedQuantizeMXScaledMMMLIRImpl())
+
+    _fused_quantize_mx_scaled_mm_op = FusedQuantizeMXScaledMMOp()
+
+    def fused_quantize_mx_scaled_mm_overrideable_neuron(
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        bias=None,
+        scale_result=None,
+        out_dtype=None,
+        fp8_dtype=torch.float8_e4m3fn,
+    ):
+        """Fused MXFP8 quantize + scaled matmul (lhs @ rhs.T), quantizing internally."""
+        return _fused_quantize_mx_scaled_mm_op(
+            lhs, rhs, bias, scale_result, out_dtype, fp8_dtype
+        )
+
+    @torch.library.custom_op("neuron::fused_quantize_mx_scaled_mm", mutates_args=())
+    def fused_quantize_mx_scaled_mm(
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        scale_result: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = torch.bfloat16,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    ) -> torch.Tensor:
+        """Fused quantize MX scaled matrix multiplication: output = lhs @ rhs.T"""
+        # Eager-only validation; under compile the body does not execute (register_fake).
+        if lhs.ndim != 2 or rhs.ndim != 2:
+            raise ValueError(
+                f"fused_quantize_mx_scaled_mm expects 2D lhs and rhs (computes "
+                f"lhs @ rhs.T), got lhs.ndim={lhs.ndim} (shape {tuple(lhs.shape)}), "
+                f"rhs.ndim={rhs.ndim} (shape {tuple(rhs.shape)})."
+            )
+        if lhs.shape[1] != rhs.shape[1]:
+            raise ValueError(
+                f"fused_quantize_mx_scaled_mm contraction dims must match: lhs is "
+                f"(M={lhs.shape[0]}, K={lhs.shape[1]}), rhs is (N={rhs.shape[0]}, "
+                f"K={rhs.shape[1]}); computes lhs @ rhs.T."
+            )
+        if (
+            lhs.dtype not in SUPPORTED_MX_INPUT_DTYPES
+            or rhs.dtype not in SUPPORTED_MX_INPUT_DTYPES
+        ):
+            raise ValueError(
+                f"fused_quantize_mx_scaled_mm lhs/rhs dtype must be one of "
+                f"{SUPPORTED_MX_INPUT_DTYPES} (bf16/f16 high-precision inputs); got "
+                f"lhs={lhs.dtype}, rhs={rhs.dtype}. fp32 is not supported and is not "
+                f"downcast implicitly."
+            )
+        if fp8_dtype not in SUPPORTED_MXFP8_DTYPES:
+            raise ValueError(
+                f"fused_quantize_mx_scaled_mm fp8_dtype must be one of "
+                f"{SUPPORTED_MXFP8_DTYPES} (the supported MXFP8 element dtypes), "
+                f"got {fp8_dtype}."
+            )
+
+        if out_dtype is None:
+            out_dtype = torch.bfloat16
+        return fused_quantize_mx_scaled_mm_overrideable_neuron(
+            lhs, rhs, bias, scale_result, out_dtype, fp8_dtype
+        )
+
+    @fused_quantize_mx_scaled_mm.register_fake
+    def fused_quantize_mx_scaled_mm_fake(
+        lhs,
+        rhs,
+        bias=None,
+        scale_result=None,
+        out_dtype=torch.bfloat16,
+        fp8_dtype=torch.float8_e4m3fn,
+    ):
+        m = lhs.shape[0]
+        n = rhs.shape[0]
+        dtype = out_dtype if out_dtype is not None else torch.bfloat16
+        return torch.empty((m, n), dtype=dtype, device=lhs.device)
+
+    # DTensor sharding strategy, co-located with the op: it references
+    # torch.ops.neuron.fused_quantize_mx_scaled_mm, so it must run after the
+    # @custom_op above registers the op.
+    @register_op_strategy(torch.ops.neuron.fused_quantize_mx_scaled_mm.default)
+    def fused_quantize_mx_scaled_mm_strategy(op_schema: OpSchema) -> OpStrategy:
+        """Sharding strategy for neuron::fused_quantize_mx_scaled_mm (lhs @ rhs.T,
+        lhs (M, K) and rhs (N, K))."""
+        mesh = op_schema.get_mesh_from_args(validate=False)
+        mat1_strategy, mat2_strategy = op_schema.args_schema[:2]
+        # "mk,nk->mn" because rhs is transposed (N, K), not (K, N).
+        mm_strategy = gen_einsum_strategies("mk,nk->mn", mesh)
+
+        filtered = []
+        for strtg in mm_strategy.strategies:
+            # gen_einsum_strategies populates input_specs for every strategy; assert
+            # rather than unpack None (which would raise an opaque error).
+            assert strtg.input_specs is not None
+            mat1_spec, mat2_spec = strtg.input_specs
+            if is_tensor_shardable(
+                mat1_strategy.shape, mat1_spec
+            ) and is_tensor_shardable(mat2_strategy.shape, mat2_spec):
+                strtg.redistribute_cost = [
+                    generate_redistribute_costs(mat1_strategy, mat1_spec),
+                    generate_redistribute_costs(mat2_strategy, mat2_spec),
+                ]
+                filtered.append(strtg)
+        mm_strategy.strategies = filtered
+        return mm_strategy
+
+    # -- neuron::fused_quantize_mx_scaled_mm compile-time bias fold -------------
+    # The fused op is called directly (no aten shim), so this decomp is the only place
+    # to intercept a bias under compile: fold it to a following add while the op keeps
+    # bias=None. Returns NotImplemented for bias=None so the bare op stays a lowered
+    # leaf (else it re-decomposes forever). Registering here -- not in torch-neuronx --
+    # is what lets compile-with-bias work standalone against mainline torch-neuronx.
+    def fused_quantize_mx_scaled_mm_decomp(
+        lhs,
+        rhs,
+        bias=None,
+        scale_result=None,
+        out_dtype=torch.bfloat16,
+        fp8_dtype=torch.float8_e4m3fn,
+    ):
+        if bias is None:
+            return NotImplemented
+        # transformFusedQuantizeMxScaledMm rejects a None out_dtype (needs a
+        # constant), so resolve an explicit None to bf16 before re-emitting the op.
+        if out_dtype is None:
+            out_dtype = torch.bfloat16
+        out = torch.ops.neuron.fused_quantize_mx_scaled_mm(
+            lhs, rhs, None, scale_result, out_dtype, fp8_dtype
+        )
+        return out + bias.to(out.dtype)
+
+    # Idempotent: register_decomposition raises ValueError on a duplicate (it guards
+    # `if op in neuron_decompositions`), so guard against re-import / re-registration.
+    # Runs after the @custom_op above so .default exists.
+    _fused_default = torch.ops.neuron.fused_quantize_mx_scaled_mm.default
+    if _fused_default not in neuron_decompositions:
+        register_decomposition([_fused_default])(fused_quantize_mx_scaled_mm_decomp)
+
+    # -- neuron::fused_quantize_mx_scaled_mm_nki (NKI matmul_mxfp8) -------------
+    # Compile-safe fused MXFP8 GEMM: the MLIR op hits a neuronx-cc bug under
+    # compile (MXScaleLayout "Invalid MX fixed boundary"); the NKI matmul_mxfp8 kernel
+    # does not. Registered here on import, guarded only on nki_hop availability.
+    _NKI_OP_NAME = "neuron::fused_quantize_mx_scaled_mm_nki"
+
+    # -- framework-side tuned matmul_mxfp8 tilings -----------------------------------
+    # Each NKI op below takes an optional ``tuned_configs``: the path of this run's
+    # tuned-config JSON ({key: entry}, nkilib's _AUTOTUNE_CACHE format), plumbed down from
+    # the training config (torchtitan kernel_tuning_config.mxfp8_matmul_configs -> MXFP8Linear ->
+    # mx_mm). A path, not a dict: op arguments must fit the custom-op schema. nkilib's
+    # resolver loads each file once, builds the kernel's key for the call and returns a hit
+    # as explicit tiling arguments; a miss returns nothing, so the kernel tiles the call
+    # itself (its _AUTOTUNE_CACHE, then its heuristic). Under torch.compile this runs when
+    # the op is traced, not every step.
+    #   MXFP8_NKI_TUNED_CONFIGS_LOG=1  print each distinct lookup once, as
+    #                                  "MXFP8_AUTOTUNE shape=MxKxN key=... hit=..."
+    _TUNED_CONFIGS_LOG = os.environ.get(
+        "MXFP8_NKI_TUNED_CONFIGS_LOG", "0"
+    ).lower() not in ("0", "false")
+    # Optional: an nkilib older than matmul_mxfp8_tuning still runs the NKI ops, untuned.
+    try:
+        from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_tuning import (
+            resolve_matmul_mxfp8_backward_configs,
+            resolve_matmul_mxfp8_configs,
+        )
+    except ImportError:
+        resolve_matmul_mxfp8_configs = resolve_matmul_mxfp8_backward_configs = None
+
+    def wrap_nki_with_tuned_configs(kernel, resolve_config):
+        """``wrap_nki(kernel)`` whose calls take ``tuned_configs`` (a JSON path or None).
+
+        ``resolve_config`` is the kernel's nkilib resolver: it returns the tuned tiling
+        arguments for the call's inputs, or {} on a miss or with no file. None (an older
+        nkilib) resolves nothing, and a ``tuned_configs`` path is then an error.
+        """
+        wrapped = wrap_nki(nki.jit(kernel), _frontend_cls=TracerFrontend)
+
+        def call(*operands, tuned_configs: Optional[str] = None, **kwargs):
+            config = {}
+            if resolve_config is not None:
+                config = resolve_config(
+                    *operands,
+                    overlays=[tuned_configs] if tuned_configs else [],
+                    log_lookups=_TUNED_CONFIGS_LOG,
+                    **kwargs,
+                )
+            elif tuned_configs:
+                raise RuntimeError(
+                    f"tuned_configs={tuned_configs!r} needs nkilib's "
+                    "matmul_mxfp8_tuning, which this nkilib does not have."
+                )
+            return wrapped[(2,)](*operands, **kwargs, **config)
+
+        return call
+
+    def _resolve_nki_out_dtype(out_dtype: torch.dtype | None) -> torch.dtype:
+        """Validate/resolve the fused NKI op out_dtype. None resolves to bf16 (the
+        op default). Reject anything the kernel cannot emit so the fake meta and the
+        real kernel agree on the output dtype -- the kernel only produces bf16/f32."""
+        if out_dtype is None:
+            return torch.bfloat16
+        if out_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(
+                "fused_quantize_mx_scaled_mm_nki out_dtype must be one of "
+                f"(torch.bfloat16, torch.float32) or None; got {out_dtype}."
+            )
+        return out_dtype
+
+    def _output_dtype_to_nl(out_dtype, nl):
+        return {torch.bfloat16: nl.bfloat16, torch.float32: nl.float32}[
+            _resolve_nki_out_dtype(out_dtype)
+        ]
+
+    def _fp8_dtype_to_str(fp8_dtype) -> str:
+        if fp8_dtype is None:
+            return "float8_e4m3fn"
+        return str(fp8_dtype).replace("torch.", "")
+
+    def register_fused_mxfp8_nki_op() -> bool:
+        """Register the NKI fused op. Safe no-op off Neuron.
+
+        Returns True after registration, False if skipped (nkilib / torch_neuronx
+        nki_hop unavailable, e.g. CPU / CI).
+        """
+        try:
+            import nki.language as nl
+            from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_generic_kernel import (
+                matmul_mxfp8,
+            )
+            from torch_neuronx.nki_hop import nki_op
+        except ImportError as e:
+            logger.warning(
+                "fused_quantize_mx_scaled_mm_nki: nkilib / torch_neuronx nki_hop "
+                "unavailable (%s); skipping NKI op registration.",
+                e,
+            )
+            return False
+
+        wrapped_matmul_mxfp8 = wrap_nki_with_tuned_configs(
+            matmul_mxfp8, resolve_matmul_mxfp8_configs
+        )
+
+        @nki_op(_NKI_OP_NAME, mutates_args={})
+        def _fused_quantize_mx_scaled_mm_nki(
+            lhs: torch.Tensor,
+            rhs: torch.Tensor,
+            out_dtype: torch.dtype,
+            fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+            tuned_configs: Optional[str] = None,
+            quant_scheme: str = "1x32",
+            disable_dma_transpose: bool = False,
+        ) -> torch.Tensor:
+            # lhs @ rhs.T (mk,nk->mn). Operands go in unswizzled and the kernel transposes
+            # on-chip: 1x32 through the PE-swizzle loader, wrapX through the fast DMA
+            # transpose. disable_dma_transpose (1x32 only; wrapX asserts in the kernel)
+            # transposes via dma_copy + nc_transpose (PE) instead.
+            return wrapped_matmul_mxfp8(
+                lhs.to(torch.bfloat16).contiguous(),
+                rhs.to(torch.bfloat16).contiguous(),
+                tuned_configs=tuned_configs,
+                run_with_lnc2=True,
+                output_dtype=_output_dtype_to_nl(out_dtype, nl),
+                float8_dtype=_fp8_dtype_to_str(fp8_dtype),
+                lhs_is_swizzled=False,
+                rhs_is_swizzled=False,
+                quant_scheme=quant_scheme,
+                fast_dma_transpose=quant_scheme == "wrapX",
+                disable_dma_transpose=disable_dma_transpose,
+            )
+
+        # Explicit meta: the GEMM output is (M, N) = (lhs.shape[0], rhs.shape[0]).
+        # Overrides nki_hop's swizzle-derived meta, which would be wrong.
+        @torch.library.register_fake(_NKI_OP_NAME, allow_override=True)
+        def _nki_fake(
+            lhs,
+            rhs,
+            out_dtype,
+            fp8_dtype=torch.float8_e4m3fn,
+            tuned_configs=None,
+            quant_scheme="1x32",
+            disable_dma_transpose=False,
+        ):
+            return torch.empty(
+                (lhs.shape[0], rhs.shape[0]),
+                dtype=_resolve_nki_out_dtype(out_dtype),
+                device=lhs.device,
+            )
+
+        # DTensor sharding strategy: required so FSDP/TP training (DTensor operands)
+        # can dispatch this op. Mirrors the MLIR fused op's strategy -- lhs (M, K) @
+        # rhs.T (rhs is (N, K)) -> (M, N), i.e. "mk,nk->mn". args_schema[:2] are the
+        # two tensor operands (out_dtype/fp8_dtype are not).
+        @register_op_strategy(torch.ops.neuron.fused_quantize_mx_scaled_mm_nki.default)
+        def _nki_strategy(op_schema: OpSchema) -> OpStrategy:
+            mesh = op_schema.get_mesh_from_args(validate=False)
+            mat1_strategy, mat2_strategy = op_schema.args_schema[:2]
+            mm_strategy = gen_einsum_strategies("mk,nk->mn", mesh)
+            filtered = []
+            for strtg in mm_strategy.strategies:
+                assert strtg.input_specs is not None
+                mat1_spec, mat2_spec = strtg.input_specs
+                if is_tensor_shardable(
+                    mat1_strategy.shape, mat1_spec
+                ) and is_tensor_shardable(mat2_strategy.shape, mat2_spec):
+                    strtg.redistribute_cost = [
+                        generate_redistribute_costs(mat1_strategy, mat1_spec),
+                        generate_redistribute_costs(mat2_strategy, mat2_spec),
+                    ]
+                    filtered.append(strtg)
+            mm_strategy.strategies = filtered
+            return mm_strategy
+
+        logger.info("registered %s.", _NKI_OP_NAME)
+        return True
+
+    # -- NKI siblings for the pre-quantized path -------------------------------
+    # aten::quantize_mx + aten::_scaled_mm lower through MLIR, where a pre-quantized
+    # weight arriving via all-gather instead of straight from a QuantizeMX node is
+    # rejected: that lowering expects _x4 packed inputs produced by QuantizeMX itself.
+    # These two ops do the same work on NKI kernels, which never reach that lowering.
+    #
+    # They are siblings rather than a NKI backend behind the existing ops because the
+    # layout is part of the op contract: aten::quantize_mx returns the logical layout
+    # (data shaped like input, scale with the quantized dim / block_size), while the NKI
+    # kernel returns the x4-swizzled form matmul_mxfp8 requires by default. Same
+    # reason the fused op has a _nki sibling rather than a second implementation.
+    #
+    # logical_layout=True switches all three NKI ops to aten::quantize_mx's layout:
+    # quantize_mx_nki(x, k_by_f=False) then matches quantize_mx(x, dim=-1) -- data [F, K],
+    # scale [F, K/32] -- and k_by_f=True matches dim=-2 -- data [K, F], scale [K/32, F].
+    # The matmuls transpose such an operand into their swizzled form on load, which costs
+    # PE and copy time per load that the swizzled layout does not.
+    _QUANT_NKI_OP_NAME = "neuron::quantize_mx_nki"
+    _PREQUANT_MM_NKI_OP_NAME = "neuron::prequantized_mx_scaled_mm_nki"
+
+    # e8m0 exponent-only scales, as the quantize kernel emits them.
+    _MX_SCALE_DTYPE = torch.float8_e8m0fnu
+    _MX_INTERLEAVE = 4
+    # nkilib quantize_mxfp8_utils.MX_PARTITION_SIZE: the MX block size, and the number of K
+    # rows one dense scale row covers.
+    _MX_SCALE_BLOCK = 32
+    # nkilib quantize_mxfp8_utils.MIN_F_FOR_LNC2: below this, LNC2 is rejected.
+    _MIN_F_FOR_LNC2 = 512
+
+    @functools.lru_cache(maxsize=None)
+    def _nkilib_has_logical_layout() -> bool:
+        """Whether nkilib can quantize to and load from the logical layout.
+
+        Probed on the quantize kernel's signature: the matmul's logical-layout loader
+        shipped with it, and the matmul signature did not change (an unswizzled operand
+        with scales is what selects it).
+        """
+        import inspect
+
+        from nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
+            quantize_block_mxfp8_kernel,
+        )
+
+        return (
+            "logical_layout"
+            in inspect.signature(quantize_block_mxfp8_kernel).parameters
+        )
+
+    def _require_logical(logical_layout: bool) -> None:
+        if logical_layout and not _nkilib_has_logical_layout():
+            raise RuntimeError(
+                "logical_layout=True needs nkilib's logical-layout MXFP8 support "
+                "(quantize_block_mxfp8_kernel(logical_layout=...)), which this nkilib "
+                "does not have."
+            )
+
+    def _check_prequant_layout(data, scale, logical_layout: bool, k_by_f: bool) -> None:
+        """Check the layout flags against a pre-quantized operand's shapes.
+
+        The fake impls and sharding rules take the output and shard dims from the flags, so
+        a flag that does not match the data would trace a wrong shape instead of raising.
+        Swizzled data is ``[K/4, F*4]`` with scales ``[K/32, F]``; logical data is ``[F, K]``
+        with ``[F, K/32]``, or ``[K, F]`` with ``[K/32, F]`` with ``k_by_f``.
+        """
+        (rows, cols), (scale_rows, scale_cols) = data.shape, scale.shape
+        if not logical_layout:
+            layout = "swizzled"
+            ok = (
+                rows * _MX_INTERLEAVE == scale_rows * _MX_SCALE_BLOCK
+                and cols == scale_cols * _MX_INTERLEAVE
+            )
+        elif k_by_f:
+            layout = "logical K-by-F"
+            ok = rows == scale_rows * _MX_SCALE_BLOCK and cols == scale_cols
+        else:
+            layout = "logical F-by-K"
+            ok = rows == scale_rows and cols == scale_cols * _MX_SCALE_BLOCK
+        if not ok:
+            raise ValueError(
+                f"data {tuple(data.shape)} with scales {tuple(scale.shape)} is not a {layout} "
+                "1x32 MXFP8 encoding; check logical_layout / rhs_k_by_f against how it was quantized."
+            )
+
+    def register_prequant_mxfp8_nki_ops() -> bool:
+        """Register the pre-quantized NKI quantize/matmul pair. No-op off Neuron.
+
+        Returns True after registration, False if skipped (nkilib / torch_neuronx
+        nki_hop unavailable, e.g. CPU / CI).
+        """
+        try:
+            import nki
+            import nki.language as nl
+            from nki.compiler.frontend import TracerFrontend
+            from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_generic_kernel import (
+                matmul_mxfp8,
+            )
+            from nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
+                quantize_block_mxfp8_kernel,
+            )
+            from torch_neuronx.nki_hop import nki_op, wrap_nki
+        except ImportError as e:
+            logger.warning(
+                "prequantized MXFP8 NKI ops: nkilib / torch_neuronx nki_hop "
+                "unavailable (%s); skipping registration.",
+                e,
+            )
+            return False
+
+        # nkilib's QuantScheme value, as matmul_mxfp8 spells it.
+        _QUANT_SCHEME_1X32 = "1x32"
+
+        # Only the quantize side is probed: matmul_mxfp8 has taken a quant_scheme for
+        # longer than the quantize kernel has. By signature, because the kernel is
+        # NKI-jitted and carries no version to read.
+        import inspect
+
+        _quantize_params = inspect.signature(quantize_block_mxfp8_kernel).parameters
+        _nkilib_has_1x32 = "quant_scheme" in _quantize_params
+        # K-by-F input support (src_orientation). Without it a [K, F] input is transposed to
+        # [F, K] on device first, which is what callers had to do themselves before.
+        _nkilib_has_k_by_f = "src_orientation" in _quantize_params
+        if _nkilib_has_k_by_f:
+            from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+                TensorOrientation,
+            )
+
+        wrapped_quantize = wrap_nki(
+            nki.jit(quantize_block_mxfp8_kernel), _frontend_cls=TracerFrontend
+        )
+        wrapped_matmul = wrap_nki_with_tuned_configs(
+            matmul_mxfp8, resolve_matmul_mxfp8_configs
+        )
+
+        @nki_op(_QUANT_NKI_OP_NAME, mutates_args={})
+        def _quantize_mx_nki(
+            input: torch.Tensor,
+            fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+            k_by_f: bool = False,
+            logical_layout: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """Quantize ``[F, K]`` (K = contraction dim) to packed MXFP8, 1x32 layout.
+
+            With ``k_by_f=True`` the input is ``[K, F]`` instead -- e.g. a ``[O, I]`` weight
+            quantized for the GEMM that contracts ``O`` -- and the kernel reads it as is, so no
+            transposed copy of it is materialized. The result is the same either way.
+
+            Returns ``(data [K/4, F*4], scales [K/32, F])``. The kernel returns
+            (scales, data); swapped here so the pair reads like every other
+            (data, scales) tuple in this file.
+
+            Scales are dense: one row per 32 K, and a row's index depends only on its K
+            position, so per-rank encodings concatenate along dim 0 into the whole-tensor
+            encoding. The pre-quantized path gathers along exactly that axis.
+
+            LNC2 splits work along F and the kernel rejects an F below
+            ``_MIN_F_FOR_LNC2``, so it is enabled per call rather than unconditionally.
+
+            With ``logical_layout=True`` the result is aten::quantize_mx's layout instead:
+            data shaped like ``input`` and the scales blocked along K in place --
+            ``(data [F, K], scales [F, K/32])``, or ``(data [K, F], scales [K/32, F])`` with
+            ``k_by_f`` -- the same values as the swizzled result, rearranged. Pass such
+            an encoding to ``prequantized_mx_scaled_mm_nki`` /
+            ``prequantized_mx_linear_backward_nki`` with ``logical_layout=True`` too, which
+            those ops use for their output and shard dims; nkilib itself reads the layout
+            from the scale shape.
+            """
+            if not _nkilib_has_1x32:
+                raise RuntimeError(
+                    "the 1x32 MXFP8 layout needs a quant_scheme argument on nkilib's "
+                    "quantize_block_mxfp8_kernel, which this nkilib does not have."
+                )
+            _require_logical(logical_layout)
+            if k_by_f and not _nkilib_has_k_by_f:
+                # Older nkilib: only [F, K] is accepted.
+                input, k_by_f = input.t(), False
+            orientation_kwargs = (
+                {"src_orientation": TensorOrientation.K_BY_F} if k_by_f else {}
+            )
+            if logical_layout:
+                orientation_kwargs["logical_layout"] = True
+            f = input.shape[1] if k_by_f else input.shape[0]
+            scales, data = wrapped_quantize[(2,)](
+                input.to(torch.bfloat16).contiguous(),
+                _fp8_dtype_to_str(fp8_dtype),
+                run_with_lnc2=f >= _MIN_F_FOR_LNC2,
+                quant_scheme=_QUANT_SCHEME_1X32,
+                **orientation_kwargs,
+            )
+            return data, scales
+
+        @torch.library.register_fake(_QUANT_NKI_OP_NAME, allow_override=True)
+        def _quantize_mx_nki_fake(
+            input, fp8_dtype=torch.float8_e4m3fn, k_by_f=False, logical_layout=False
+        ):
+            # Must match the kernel's dense scale layout: scales (K // 32, F), one row per
+            # 32 K, against data (K // 4, F * 4). Getting this wrong does not raise -- the
+            # traced graph just disagrees with what the kernel writes, and the result is
+            # NaN.
+            k, f = input.shape if k_by_f else input.shape[::-1]
+            if logical_layout:
+                # Data keeps the input shape; the scales divide its K dim by 32.
+                scale_shape = (
+                    (k // _MX_SCALE_BLOCK, f) if k_by_f else (f, k // _MX_SCALE_BLOCK)
+                )
+                return (
+                    torch.empty(
+                        tuple(input.shape), dtype=fp8_dtype, device=input.device
+                    ),
+                    torch.empty(
+                        scale_shape, dtype=_MX_SCALE_DTYPE, device=input.device
+                    ),
+                )
+            return (
+                torch.empty(
+                    (k // _MX_INTERLEAVE, f * _MX_INTERLEAVE),
+                    dtype=fp8_dtype,
+                    device=input.device,
+                ),
+                torch.empty(
+                    (k // _MX_SCALE_BLOCK, f),
+                    dtype=_MX_SCALE_DTYPE,
+                    device=input.device,
+                ),
+            )
+
+        @nki_op(_PREQUANT_MM_NKI_OP_NAME, mutates_args={})
+        def _prequantized_mx_scaled_mm_nki(
+            lhs: torch.Tensor,
+            rhs_data: torch.Tensor,
+            rhs_scale: torch.Tensor,
+            out_dtype: torch.dtype,
+            fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+            tuned_configs: Optional[str] = None,
+            logical_layout: bool = False,
+            rhs_k_by_f: bool = False,
+        ) -> torch.Tensor:
+            """``lhs @ rhs.T`` (mk,nk->mn) with rhs already quantized in the 1x32 layout.
+
+            ``lhs`` is bf16 ``[M, K]``, quantized inside the kernel. rhs arrives as
+            ``data [K/4, N*4]`` plus dense ``scales [K/32, N]``, what ``quantize_mx_nki``
+            produces for a ``[N, K]`` weight.
+
+            No host swizzle: the kernel's PE loader interleaves the lhs on-chip, so the
+            lhs goes in as ``[M, K]`` untransposed. It carries an F % 512 requirement on
+            the token axis, which the kernel asserts itself.
+
+            Encodings go in as ``rhs`` + ``rhs_scales=``, NOT a ``(data, scales)`` tuple:
+            ``TensorDescriptor`` holds them as separate fields and dereferences
+            ``data.shape``, so a tuple raises ``'tuple' object has no attribute 'shape'``.
+            The kernel docstring's tuple example does not match its code.
+
+            ``use_scale_packing`` is False: it now only controls SBUF packing, and HBM
+            scales are always dense, which ``TensorDescriptor`` asserts.
+
+            ``logical_layout=True``: rhs is ``quantize_mx_nki(..., logical_layout=True)``
+            output instead -- ``data [N, K]``, ``scales [N, K/32]``, or with ``rhs_k_by_f``
+            ``data [K, N]``, ``scales [K/32, N]`` (e.g. a ``[O, I]`` weight blocked along
+            ``O`` for the GEMM contracting ``O``). ``rhs_k_by_f`` is ignored when swizzled:
+            swizzled data always leads with K. nkilib reads the layout from the scale
+            shape; ``logical_layout`` and ``rhs_k_by_f`` give the fake impl and the
+            sharding rule the output and shard dims.
+            """
+            _require_logical(logical_layout)
+            _check_prequant_layout(rhs_data, rhs_scale, logical_layout, rhs_k_by_f)
+            return wrapped_matmul(
+                lhs.to(torch.bfloat16).contiguous(),
+                rhs_data,
+                tuned_configs=tuned_configs,
+                run_with_lnc2=True,
+                output_dtype=_output_dtype_to_nl(out_dtype, nl),
+                float8_dtype=_fp8_dtype_to_str(fp8_dtype),
+                rhs_scales=rhs_scale,
+                use_scale_packing=False,
+                quant_scheme=_QUANT_SCHEME_1X32,
+                lhs_is_swizzled=False,
+                load_with_PE_swizzle=True,
+            )
+
+        def _rhs_n_dim(logical_layout: bool, rhs_k_by_f: bool) -> int:
+            """The dim of both rhs encodings that holds N (the other holds K)."""
+            return 0 if logical_layout and not rhs_k_by_f else 1
+
+        @torch.library.register_fake(_PREQUANT_MM_NKI_OP_NAME, allow_override=True)
+        def _prequant_mm_nki_fake(
+            lhs,
+            rhs_data,
+            rhs_scale,
+            out_dtype,
+            fp8_dtype=torch.float8_e4m3fn,
+            tuned_configs=None,
+            logical_layout=False,
+            rhs_k_by_f=False,
+        ):
+            _check_prequant_layout(rhs_data, rhs_scale, logical_layout, rhs_k_by_f)
+            # Swizzled rhs_scale is [K/32, N], so N is its dim 1; lhs is [M, K].
+            return torch.empty(
+                (lhs.shape[0], rhs_scale.shape[_rhs_n_dim(logical_layout, rhs_k_by_f)]),
+                dtype=_resolve_nki_out_dtype(out_dtype),
+                device=lhs.device,
+            )
+
+        # DTensor strategies, in the same form as the torchao triton_to_mxfp8_dim1 rule:
+        # (output_placements, input_placements), one input entry per arg (None for
+        # non-tensors). Both encodings come back transposed relative to the input --
+        # input [F, K] -> data [K/4, F*4], scales [K/32, F] -- so the shard dim flips.
+        @register_sharding(torch.ops.neuron.quantize_mx_nki.default)
+        def _quantize_mx_nki_sharding(
+            input, fp8_dtype=torch.float8_e4m3fn, k_by_f=False, logical_layout=False
+        ):
+            # Input dims of F and K: [F, K] by default, [K, F] with k_by_f.
+            f_dim, k_dim = (1, 0) if k_by_f else (0, 1)
+            non_tensor = [None, None, None]
+            # Swizzled outputs lead with K, so F lands on dim 1 and K on dim 0. Logical
+            # outputs keep the input's dims.
+            out_f, out_k = (f_dim, k_dim) if logical_layout else (1, 0)
+            replicate = ([Replicate(), Replicate()], [Replicate()] + non_tensor)
+            # Shard F: F is the free axis, blocks never cross it.
+            shard_f = ([Shard(out_f), Shard(out_f)], [Shard(f_dim)] + non_tensor)
+            # Shard K: only sound when each shard holds whole 32-element blocks (and, swizzled,
+            # a multiple of 4 of them, since K maps to swizzled dim 0 as K/4). mx_prequant's
+            # _check_shard enforces that before quantizing.
+            shard_k = ([Shard(out_k), Shard(out_k)], [Shard(k_dim)] + non_tensor)
+            return [replicate, shard_f, shard_k]
+
+        @register_sharding(torch.ops.neuron.prequantized_mx_scaled_mm_nki.default)
+        def _prequant_mm_nki_sharding(
+            lhs,
+            rhs_data,
+            rhs_scale,
+            out_dtype,
+            fp8_dtype=torch.float8_e4m3fn,
+            tuned_configs=None,
+            logical_layout=False,
+            rhs_k_by_f=False,
+        ):
+            # The packed rhs still carries both logical axes, so the full mk,nk->mn set
+            # is expressible -- N is dim 1 of both encodings (data [K/4, N*4], scales
+            # [K/32, N]) and K is dim 0 of both. Offering only m-sharding forces the
+            # output to Replicate, which then collides with the TP activation layout
+            # downstream (SimpleFSDPRMSNorm expecting Shard(dim=2)).
+            # out_dtype, fp8_dtype, tuned_configs, logical_layout, rhs_k_by_f
+            non_tensor = [None, None, None, None, None]
+            # Logical F-by-K rhs ([N, K], [N, K/32]) holds N on dim 0 and K on dim 1; every
+            # other layout the reverse.
+            rhs_n = _rhs_n_dim(logical_layout, rhs_k_by_f)
+            rhs_k = 1 - rhs_n
+            replicate = (
+                [Replicate()],
+                [Replicate(), Replicate(), Replicate()] + non_tensor,
+            )
+            # shard M: rows of the activation
+            shard_m = (
+                [Shard(0)],
+                [Shard(0), Replicate(), Replicate()] + non_tensor,
+            )
+            # shard N: colwise TP weight -> output sharded on its last dim
+            shard_n = (
+                [Shard(1)],
+                [Replicate(), Shard(rhs_n), Shard(rhs_n)] + non_tensor,
+            )
+            # shard K: rowwise TP weight -> contraction is split, output is Partial.
+            #
+            # Slicing a *packed* encoding along dim 0 IS a valid K split, which is not
+            # obvious: the packed row axis is tile-major (row tile*128 + p, slot j holds
+            # K = tile*512 + j*128 + p), so rows [tile*128, (tile+1)*128) cover exactly
+            # K [tile*512, (tile+1)*512). The stride-128 interleave is within a tile, not
+            # across them, so any 128-row boundary is a 512-element K boundary -- true for
+            # every TP degree here given MIN_K = 512 in mx_prequant. Under 1x32 the packed
+            # row axis is K-consecutive instead, so a row split is a K split outright, and
+            # a logical-layout K split is one along K itself.
+            #
+            # Do not remove this entry. Without it a rowwise encoding arriving Shard(0)
+            # must redistribute to Replicate, and that fp8 collective fails compilation
+            # on a dtype mismatch (legacy float8e4 vs OCP float8_e4m3fn_x4) besides
+            # being a known-corrupting path.
+            shard_k = (
+                [Partial()],
+                [Shard(1), Shard(rhs_k), Shard(rhs_k)] + non_tensor,
+            )
+            return [replicate, shard_m, shard_n, shard_k]
+
+        logger.info(
+            "registered %s and %s.", _QUANT_NKI_OP_NAME, _PREQUANT_MM_NKI_OP_NAME
+        )
+        return True
+
+    # -- neuron::fused_quantize_mx_linear_backward_nki (NKI matmul_mxfp8_backward) --
+    # Both backward GEMMs of a linear layer in one NKI kernel. Unlike two calls to the
+    # fused forward op, the operands go in natural layout -- dY [M, N], W [N, K],
+    # X [M, K] -- and the kernel handles the K-by-F orientation of W (dX) and of dY/X
+    # (dW) on-chip, so no host transposes of W, dY or X are materialized. Takes the same
+    # quant_scheme / disable_dma_transpose args as the forward op.
+    _BWD_NKI_OP_NAME = "neuron::fused_quantize_mx_linear_backward_nki"
+    _PREQUANT_BWD_NKI_OP_NAME = "neuron::prequantized_mx_linear_backward_nki"
+
+    def register_fused_mxfp8_backward_nki_op() -> bool:
+        """Register the NKI fused linear-backward op. Safe no-op off Neuron.
+
+        Returns True after registration, False if skipped (nkilib backward kernel /
+        torch_neuronx nki_hop unavailable, e.g. CPU / CI).
+        """
+        try:
+            import nki.language as nl
+            from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_generic_backward_kernel import (
+                matmul_mxfp8_backward,
+            )
+            from torch_neuronx.nki_hop import nki_op
+        except ImportError as e:
+            logger.warning(
+                "fused_quantize_mx_linear_backward_nki: nkilib backward kernel / "
+                "torch_neuronx nki_hop unavailable (%s); skipping registration.",
+                e,
+            )
+            return False
+
+        wrapped_backward = wrap_nki_with_tuned_configs(
+            matmul_mxfp8_backward, resolve_matmul_mxfp8_backward_configs
+        )
+
+        @nki_op(_BWD_NKI_OP_NAME, mutates_args={})
+        def _fused_quantize_mx_linear_backward_nki(
+            grad_output: torch.Tensor,
+            weight: torch.Tensor,
+            input: torch.Tensor,
+            out_dtype: torch.dtype,
+            fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+            tuned_configs: Optional[str] = None,
+            quant_scheme: str = "1x32",
+            disable_dma_transpose: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            # grad_input = grad_output @ weight, grad_weight = grad_output.T @ input.
+            return wrapped_backward(
+                grad_output.to(torch.bfloat16).contiguous(),
+                weight.to(torch.bfloat16).contiguous(),
+                input.to(torch.bfloat16).contiguous(),
+                tuned_configs=tuned_configs,
+                float8_dtype=_fp8_dtype_to_str(fp8_dtype),
+                output_dtype=_output_dtype_to_nl(out_dtype, nl),
+                run_with_lnc2=True,
+                # None = per-phase auto shard axis (larger of M/N), as the forward op
+                # gets by not passing it; the kernel's own default forces RHS.
+                lnc_2_shard_rhs=None,
+                quant_scheme=quant_scheme,
+                # wrapX: the fast DGT for the F-by-K dY load in the dX phase.
+                fast_dma_transpose=quant_scheme == "wrapX",
+                disable_dma_transpose=disable_dma_transpose,
+            )
+
+        @torch.library.register_fake(_BWD_NKI_OP_NAME, allow_override=True)
+        def _bwd_nki_fake(
+            grad_output,
+            weight,
+            input,
+            out_dtype,
+            fp8_dtype=torch.float8_e4m3fn,
+            tuned_configs=None,
+            quant_scheme="1x32",
+            disable_dma_transpose=False,
+        ):
+            dtype = _resolve_nki_out_dtype(out_dtype)
+            return (
+                torch.empty(
+                    (grad_output.shape[0], weight.shape[1]),
+                    dtype=dtype,
+                    device=grad_output.device,
+                ),
+                torch.empty(
+                    (grad_output.shape[1], input.shape[1]),
+                    dtype=dtype,
+                    device=grad_output.device,
+                ),
+            )
+
+        # DTensor sharding strategy, derived like the forward ops' (gen_einsum_strategies
+        # filtered by is_tensor_shardable). The op is two einsums over one index space,
+        # dY [m, n], W [n, k], X [m, k]:
+        #   dX = "mn,nk->mk" (dY, W)    dW = "mn,mk->nk" (dY, X)
+        # so take the strategies of each and keep every pair that agrees on dY's
+        # placement; a kept pair is one strategy (dY, W, X) -> (dX, dW).
+        # args_schema[:3] are the tensor operands (out_dtype/fp8_dtype are not).
+        @register_op_strategy(
+            torch.ops.neuron.fused_quantize_mx_linear_backward_nki.default
+        )
+        def _bwd_nki_strategy(op_schema: OpSchema) -> OpStrategy:
+            mesh = op_schema.get_mesh_from_args(validate=False)
+            dy_strategy, w_strategy, x_strategy = op_schema.args_schema[:3]
+            dx_strategies = gen_einsum_strategies("mn,nk->mk", mesh).strategies
+            dw_strategies = gen_einsum_strategies("mn,mk->nk", mesh).strategies
+            strategies = []
+            for dx in dx_strategies:
+                assert dx.input_specs is not None
+                dy_spec, w_spec = dx.input_specs
+                for dw in dw_strategies:
+                    assert dw.input_specs is not None
+                    dw_dy_spec, x_spec = dw.input_specs
+                    if dw_dy_spec.placements != dy_spec.placements:
+                        continue
+                    if not (
+                        is_tensor_shardable(dy_strategy.shape, dy_spec)
+                        and is_tensor_shardable(w_strategy.shape, w_spec)
+                        and is_tensor_shardable(x_strategy.shape, x_spec)
+                    ):
+                        continue
+                    strategies.append(
+                        OpSpec(
+                            output_specs=(dx.output_spec, dw.output_spec),
+                            input_specs=(dy_spec, w_spec, x_spec),
+                            redistribute_cost=[
+                                generate_redistribute_costs(dy_strategy, dy_spec),
+                                generate_redistribute_costs(w_strategy, w_spec),
+                                generate_redistribute_costs(x_strategy, x_spec),
+                            ],
+                        )
+                    )
+            return OpStrategy(strategies)
+
+        # The fused linear backward for the pre-quantized weight path: the same
+        # matmul_mxfp8_backward kernel, but W arrives as its 1x32 dgrad encoding (what
+        # quantize_mx_nki produces for W.t()) instead of bf16. dY and X still go in natural
+        # layout, so dW = dY.T @ X loads both K-by-F on-chip and neither is transposed on the
+        # host -- the transposes the two-op prequant backward pays for.
+        @nki_op(_PREQUANT_BWD_NKI_OP_NAME, mutates_args={})
+        def _prequantized_mx_linear_backward_nki(
+            grad_output: torch.Tensor,
+            weight_data: torch.Tensor,
+            weight_scale: torch.Tensor,
+            input: torch.Tensor,
+            out_dtype: torch.dtype,
+            fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+            tuned_configs: Optional[str] = None,
+            logical_layout: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """``(dY @ W, dY.T @ X)`` with W given as its 1x32 dgrad encoding.
+
+            ``grad_output`` is bf16 ``[M, N]`` and ``input`` bf16 ``[M, K]``, both
+            quantized inside the kernel. ``weight_data [N/4, K*4]`` and dense
+            ``weight_scale [N/32, K]`` are ``quantize_mx_nki(W.t())`` for a ``[N, K]``
+            weight: blocked along N, the dX contraction.
+
+            Plain local tensors only (no DTensor sharding rule): the one caller,
+            torchtitan's ``_PrequantMM``, runs it inside an autograd.Function on local
+            shards. Like the other pre-quantized ops it takes no
+            ``disable_dma_transpose``, so the whole prequant path keys the same
+            DMA-transpose cache entries.
+
+            ``logical_layout=True``: the encoding is
+            ``quantize_mx_nki(W, k_by_f=True, logical_layout=True)`` -- ``data [N, K]``
+            (W's own shape), ``scales [N/32, K]``; nkilib reads the layout from the scale
+            shape.
+            """
+            _require_logical(logical_layout)
+            _check_prequant_layout(weight_data, weight_scale, logical_layout, True)
+            return wrapped_backward(
+                grad_output.to(torch.bfloat16).contiguous(),
+                weight_data,
+                input.to(torch.bfloat16).contiguous(),
+                tuned_configs=tuned_configs,
+                float8_dtype=_fp8_dtype_to_str(fp8_dtype),
+                output_dtype=_output_dtype_to_nl(out_dtype, nl),
+                run_with_lnc2=True,
+                # None = per-phase auto shard axis, as in the bf16 fused backward op.
+                lnc_2_shard_rhs=None,
+                weight_scales=weight_scale,
+                weights_is_swizzled=not logical_layout,
+                use_scale_packing=False,
+                quant_scheme="1x32",
+            )
+
+        @torch.library.register_fake(_PREQUANT_BWD_NKI_OP_NAME, allow_override=True)
+        def _prequant_bwd_nki_fake(
+            grad_output,
+            weight_data,
+            weight_scale,
+            input,
+            out_dtype,
+            fp8_dtype=torch.float8_e4m3fn,
+            tuned_configs=None,
+            logical_layout=False,
+        ):
+            _check_prequant_layout(weight_data, weight_scale, logical_layout, True)
+            # weight_scale is [N/32, K] in both layouts, so K is its dim 1.
+            dtype = _resolve_nki_out_dtype(out_dtype)
+            return (
+                torch.empty(
+                    (grad_output.shape[0], weight_scale.shape[1]),
+                    dtype=dtype,
+                    device=grad_output.device,
+                ),
+                torch.empty(
+                    (grad_output.shape[1], input.shape[1]),
+                    dtype=dtype,
+                    device=grad_output.device,
+                ),
+            )
+
+        logger.info("registered %s and %s.", _BWD_NKI_OP_NAME, _PREQUANT_BWD_NKI_OP_NAME)
+        return True
+
+    # Register on import so importing torchao kernels registers the NKI op.
+    register_fused_mxfp8_nki_op()
+    register_prequant_mxfp8_nki_ops()
+    register_fused_mxfp8_backward_nki_op()

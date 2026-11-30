@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 #
@@ -131,7 +133,7 @@ def generate_permute_indices(
     num_ranks: int,
     max_len: int,
     alignment: int,
-    use_cpu: bool = False,
+    use_cpu: bool | None = None,
 ):
     """
     Prepare permutation indices and the number of tokens for each expert.
@@ -159,7 +161,16 @@ def generate_permute_indices(
     m_offsets = torch.cumsum(m_sizes, 0)
     write_offsets = m_offsets - m_sizes
 
+    # fill_indices_wrapper is a @triton.jit kernel, so it only works where triton has
+    # an active backend driver (CUDA). Default to the CPU path off CUDA -- without
+    # this, any non-CUDA device fails with "0 active drivers" before reaching any
+    # MXFP8 code. Explicit use_cpu= still wins; CUDA behaviour is unchanged.
+    if use_cpu is None:
+        use_cpu = not tokens_per_expert_group.is_cuda
+
     if use_cpu:
+        # fill_indices_cpu allocates on CPU; move the result back to the input's
+        # device so it can index device tensors downstream.
         permuted_indices = fill_indices_cpu(
             tokens_per_expert_group,
             start_index_values,
@@ -167,7 +178,7 @@ def generate_permute_indices(
             experts_per_rank,
             num_ranks,
             max_len,
-        )
+        ).to(tokens_per_expert_group.device)
     else:
         permuted_indices = fill_indices_wrapper(
             tokens_per_expert_group,

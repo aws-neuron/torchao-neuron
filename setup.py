@@ -1,5 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -139,16 +142,23 @@ def use_debug_mode():
     return os.getenv("DEBUG", "0") == "1"
 
 
-import torch
-from torch.utils.cpp_extension import (
-    CUDA_HOME,
-    IS_WINDOWS,
-    ROCM_HOME,
-    BuildExtension,
-    CppExtension,
-    CUDAExtension,
-    _get_cuda_arch_flags,
-)
+if use_cpp != "0":
+    import torch
+    from torch.utils.cpp_extension import (
+        CUDA_HOME,
+        IS_WINDOWS,
+        ROCM_HOME,
+        BuildExtension,
+        CppExtension,
+        CUDAExtension,
+        _get_cuda_arch_flags,
+    )
+else:
+    # Pure-Python wheel (e.g. Neuron): torch may be absent from the build env
+    # and no C++ extensions are compiled (get_extensions() returns []). Fall back
+    # to setuptools' build_ext so TorchAOBuildExt still defines at import time; it
+    # is only wired into cmdclass below when USE_CPP != 0, so it never runs here.
+    from setuptools.command.build_ext import build_ext as BuildExtension
 
 
 # Check if torch version is at least 2.10.0 (for stable ABI support)
@@ -300,6 +310,9 @@ def check_submodules():
         )
 
     if bool(os.getenv("USE_SYSTEM_LIBS", False)):
+        return
+    # The fork ships no submodules (cutlass removed); nothing to check.
+    if not os.path.exists(os.path.join(cwd, ".gitmodules")):
         return
     folders = get_submodule_folders()
     # If none of the submodule folders exists, try to initialize them
@@ -895,10 +908,17 @@ class TorchAOBuildPy(build_py_orig):
 if use_cpp != "0":
     check_submodules()
 
+# TorchAOBuildExt is only needed to compile C++ extensions; skip it (and its torch
+# dependency) for pure-Python wheels.
+cmdclass = {"build_py": TorchAOBuildPy}
+if use_cpp != "0":
+    cmdclass["build_ext"] = TorchAOBuildExt
+
 setup(
-    name="torchao",
+    name="torchao-neuron",
     version=version + version_suffix,
-    packages=find_packages(exclude=["benchmarks", "benchmarks.*"]),
+    # Top-level `test` would install as site-packages/test.
+    packages=find_packages(exclude=["benchmarks", "benchmarks.*", "test", "test.*"]),
     include_package_data=True,
     package_data={
         "torchao.kernel.configs": ["*.pkl"],
@@ -909,11 +929,11 @@ setup(
     },
     ext_modules=get_extensions(),
     extras_require={"dev": read_requirements("dev-requirements.txt")},
-    description="Package for applying ao techniques to GPU models",
+    description="MXFP8 quantization for PyTorch on AWS Trainium",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",
-    url="https://github.com/pytorch/ao",
-    cmdclass={"build_ext": TorchAOBuildExt, "build_py": TorchAOBuildPy},
+    url="https://github.com/aws-neuron/torchao-neuron",
+    cmdclass=cmdclass,
     options={
         "bdist_wheel": {"py_limited_api": "cp310"} if not is_freethreaded() else {}
     },

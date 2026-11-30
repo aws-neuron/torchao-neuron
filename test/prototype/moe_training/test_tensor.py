@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -8,9 +10,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from torchao.utils import is_trn3
+
 # Skip module if basic requirements aren't met
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required", allow_module_level=True)
+if not (torch.cuda.is_available() or is_trn3()):
+    pytest.skip("CUDA or Neuron device required", allow_module_level=True)
 
 from torchao.prototype.moe_training.config import (
     Float8TrainingOpConfig,
@@ -32,6 +36,7 @@ from torchao.prototype.mx_formats.kernels import (
     _triton_kernels_available,
 )
 from torchao.quantization.utils import compute_error
+from torchao.testing.utils import MX_DEVICE
 from torchao.utils import is_sm_at_least_100
 
 
@@ -43,13 +48,33 @@ from torchao.utils import is_sm_at_least_100
 )
 @pytest.mark.parametrize(
     "cast_kernel_choice",
-    [MXFP8Dim1CastKernelChoice.CUDA, MXFP8Dim1CastKernelChoice.CUTEDSL],
+    [
+        MXFP8Dim1CastKernelChoice.CUDA,
+        MXFP8Dim1CastKernelChoice.CUTEDSL,
+        MXFP8Dim1CastKernelChoice.NEURON_MLIR,
+        MXFP8Dim1CastKernelChoice.NEURON_NKI,
+    ],
 )
 def test_mxfp8_training_tensor_ops_fwd_bwd(
-    op_name, batch_size, recipe, cast_kernel_choice
+    op_name, batch_size, recipe, cast_kernel_choice, request
 ):
+    # Each cast kernel choice is device-specific: NEURON_MLIR needs a trn3 device,
+    # CUDA/CUTEDSL need their CUDA kernels. Skip the choices the device cannot run.
+    if cast_kernel_choice in (
+        MXFP8Dim1CastKernelChoice.NEURON_MLIR,
+        MXFP8Dim1CastKernelChoice.NEURON_NKI,
+    ):
+        if not is_trn3():
+            pytest.skip(f"{cast_kernel_choice} cast kernel requires a Neuron trn3 device")
+    elif is_trn3():
+        pytest.skip(f"{cast_kernel_choice} is a CUDA cast kernel; running on Neuron")
+
     if recipe != MXFP8TrainingRecipe.MXFP8_EMULATED_RCEIL:
-        if not is_sm_at_least_100() or not _triton_kernels_available:
+        # trn3: the NEURON_MLIR cast kernel is registered, no SM gate; the gemm
+        # is torch._scaled_mm.
+        if not is_trn3() and (
+            not is_sm_at_least_100() or not _triton_kernels_available
+        ):
             pytest.skip("SM 100+ required for real MXFP8 support")
         if (
             cast_kernel_choice == MXFP8Dim1CastKernelChoice.CUDA
@@ -77,10 +102,12 @@ def test_mxfp8_training_tensor_ops_fwd_bwd(
     else:
         A_shape = (batch_size, M, K)
 
-    A = torch.randn(*A_shape, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    B = torch.randn(N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    A = torch.randn(
+        *A_shape, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True
+    )
+    B = torch.randn(N, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True)
     bias = (
-        torch.randn(N, dtype=torch.bfloat16, device="cuda")
+        torch.randn(N, dtype=torch.bfloat16, device=MX_DEVICE)
         if op_name == "linear"
         else None
     )
@@ -153,7 +180,7 @@ def test_mxfp8_training_tensor_ops_fwd_bwd(
 def test_mxfp8_training_tensor_ops_preserve_subclass():
     config = MXFP8TrainingOpConfig.from_recipe(MXFP8TrainingRecipe.MXFP8_EMULATED_RCEIL)
 
-    B = torch.randn(64, 32, dtype=torch.bfloat16, device="cuda")
+    B = torch.randn(64, 32, dtype=torch.bfloat16, device=MX_DEVICE)
     B_mxfp8 = MXFP8TrainingWeightWrapperTensor(B, config)
 
     # view
@@ -192,7 +219,15 @@ def test_mxfp8_training_tensor_ops_preserve_subclass():
 @pytest.mark.parametrize(
     "float8_linear_recipe", ["tensorwise", "rowwise", "rowwise_with_gw_hp"]
 )
-def test_float8_training_tensor_ops_fwd_bwd(op_name, batch_size, float8_linear_recipe):
+def test_float8_training_tensor_ops_fwd_bwd(
+    op_name, batch_size, float8_linear_recipe, request
+):
+    if is_trn3():
+        request.applymarker(
+            pytest.mark.xfail(
+                reason="Float8 tensorwise / rowwise training tests not yet onboarded on Neuron"
+            )
+        )
     # mm doesn't support batching
     if op_name == "mm" and batch_size is not None:
         pytest.skip("mm doesn't support batching")
@@ -216,10 +251,12 @@ def test_float8_training_tensor_ops_fwd_bwd(op_name, batch_size, float8_linear_r
     else:
         A_shape = (batch_size, M, K)
 
-    A = torch.randn(*A_shape, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    B = torch.randn(N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    A = torch.randn(
+        *A_shape, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True
+    )
+    B = torch.randn(N, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True)
     bias = (
-        torch.randn(N, dtype=torch.bfloat16, device="cuda")
+        torch.randn(N, dtype=torch.bfloat16, device=MX_DEVICE)
         if op_name == "linear"
         else None
     )
@@ -296,6 +333,11 @@ def test_float8_training_tensor_ops_fwd_bwd(op_name, batch_size, float8_linear_r
 def test_mxfp8_grouped_mm_with_bias(recipe, use_bias):
     """Test that bias is correctly forwarded through MXFP8TrainingWeightWrapperTensor.__torch_function__
     for the grouped_mm dispatch path."""
+    # grouped_mm is the MoE path; the Neuron MXFP8 MoE kernels are not integrated
+    # in torchao yet, so this cannot run on trn3 regardless of recipe.
+    if is_trn3():
+        pytest.skip("MXFP8 grouped_mm (MoE) is not integrated for Neuron")
+
     if recipe != MXFP8TrainingRecipe.MXFP8_EMULATED_RCEIL:
         if not is_sm_at_least_100() or not _triton_kernels_available:
             pytest.skip("SM 100+ required for real MXFP8 support")
@@ -305,12 +347,12 @@ def test_mxfp8_grouped_mm_with_bias(recipe, use_bias):
     config = MXFP8TrainingOpConfig.from_recipe(recipe)
 
     M, K, N, num_experts = 4096, 1024, 2048, 8
-    A = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    A = torch.randn(M, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True)
     B = torch.randn(
-        num_experts, N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True
+        num_experts, N, K, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True
     )
     bias = (
-        torch.randn(N, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        torch.randn(N, dtype=torch.bfloat16, device=MX_DEVICE, requires_grad=True)
         if use_bias
         else None
     )

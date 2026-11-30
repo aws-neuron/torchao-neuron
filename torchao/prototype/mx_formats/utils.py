@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
@@ -208,8 +210,23 @@ def _to_mxfp8_dim1_kernel_wrapper(
             blocked_scale_output=True,
         )
         is_swizzled_scales = True
+    elif cast_kernel_choice == MXFP8Dim1CastKernelChoice.NEURON_MLIR:
+        from torchao.prototype.mx_formats.kernels import neuron_mlir_to_mxfp8_dim1
+
+        a_data, a_scale = neuron_mlir_to_mxfp8_dim1(
+            a, block_size, elem_dtype, scale_calculation_mode
+        )
+    elif cast_kernel_choice == MXFP8Dim1CastKernelChoice.NEURON_NKI:
+        from torchao.prototype.mx_formats.kernels import neuron_nki_to_mxfp8_dim1
+
+        a_data, a_scale = neuron_nki_to_mxfp8_dim1(
+            a, block_size, elem_dtype, scale_calculation_mode
+        )
     else:
-        raise ValueError(f"must be one of [CUDA, TRITON], got {cast_kernel_choice}")
+        raise ValueError(
+            "cast_kernel_choice must be one of [TRITON, CUDA, CUTEDSL, NEURON_MLIR, NEURON_NKI], "
+            f"got {cast_kernel_choice}"
+        )
 
     # MXTensor wraps DTensor inner tensors directly (MXTensor(DTensor) ordering).
     # DTensor's .t() handles placement transposition automatically.

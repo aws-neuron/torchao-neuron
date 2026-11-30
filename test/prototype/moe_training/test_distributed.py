@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 ######################################################################
@@ -17,17 +19,29 @@ import os
 import pytest
 import torch
 
-from torchao.utils import is_MI300, is_MI350, is_ROCM, is_sm_at_least_89
+from torchao.testing.utils import MX_DEVICE
+from torchao.utils import is_MI300, is_MI350, is_ROCM, is_sm_at_least_89, is_trn3
 
-if not torch.cuda.is_available() or not (
-    is_sm_at_least_89() or is_MI300() or is_MI350()
+# --- Neuron (trn3) enablement ------------------------------------------------
+# Widen the CUDA-only gates so these cases also run on a Neuron device. On trn3
+# "neuron" is the registered torch.distributed backend; nccl is unavailable.
+# CUDA behaviour is unchanged -- every branch falls back to its original value.
+
+
+if is_trn3():
+    torch.compiler.set_default_backend("neuron")
+# ---------------------------------------------------------------------------
+
+if not is_trn3() and (
+    not torch.cuda.is_available()
+    or not (is_sm_at_least_89() or is_MI300() or is_MI350())
 ):
     pytest.skip(
         "Requires FP8-capable GPU (CUDA SM89+, MI300, or MI350)",
         allow_module_level=True,
     )
 
-if is_ROCM():
+if not is_trn3() and (is_ROCM()):
     pytest.skip(
         "Distributed MoE tests require world_size=4; ROCm CI has 1 device",
         allow_module_level=True,
@@ -96,7 +110,7 @@ def distributed_env():
     )
 
     torch.manual_seed(1)
-    torch.cuda.set_device(rank)
+    torch.get_device_module(MX_DEVICE).set_device(rank)
 
     # Create meshes for different parallelization strategies:
     # - tp_mesh: 1D mesh for tensor parallel only
@@ -104,11 +118,11 @@ def distributed_env():
     # - dp_mesh: 1D mesh for FSDP only
     # - ep_tp_mesh: 2D mesh for combined EP and TP
     # - dp_tp_mesh: 2D mesh for combined FSDP and TP
-    tp_mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("tp",))
-    ep_mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("ep",))
-    dp_mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("dp",))
-    ep_tp_mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("ep", "tp"))
-    dp_tp_mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("dp", "tp"))
+    tp_mesh = init_device_mesh(MX_DEVICE, (world_size,), mesh_dim_names=("tp",))
+    ep_mesh = init_device_mesh(MX_DEVICE, (world_size,), mesh_dim_names=("ep",))
+    dp_mesh = init_device_mesh(MX_DEVICE, (world_size,), mesh_dim_names=("dp",))
+    ep_tp_mesh = init_device_mesh(MX_DEVICE, (2, 2), mesh_dim_names=("ep", "tp"))
+    dp_tp_mesh = init_device_mesh(MX_DEVICE, (2, 2), mesh_dim_names=("dp", "tp"))
 
     yield {
         "tp_mesh": tp_mesh,
@@ -158,6 +172,11 @@ def distributed_env():
         },
     ],
 )
+@pytest.mark.xfail(
+    is_trn3(),
+    reason="MoE grouped_mm on Neuron: MXFP8 AUTO needs SM100-only kernels and the BF16 "
+    "reference grouped_mm hits NRT resource-allocation failures",
+)
 def test_moe_training_parallel(
     parallel_strategy: str,
     compile: bool,
@@ -177,13 +196,16 @@ def test_moe_training_parallel(
         recipe_config["min_input_grad_sqnr"],
         recipe_config["min_param_grad_sqnr"],
     )
-    assert torch.cuda.is_available()
+    assert torch.cuda.is_available() or is_trn3()
 
     if recipe in (
         MXFP8TrainingRecipe.MXFP8_RCEIL,
         MXFP8TrainingRecipe.MXFP8_RCEIL_WGRAD_WITH_HP,
     ):
-        if torch.cuda.get_device_capability() != (10, 0):
+        if not is_trn3() and torch.cuda.get_device_capability() != (
+            10,
+            0,
+        ):
             pytest.skip(
                 f"Non-emulated mode only supported on compute capability 10.0 and found {torch.cuda.get_device_capability()}"
             )
@@ -207,10 +229,10 @@ def test_moe_training_parallel(
     )
     dim, hidden_dim = 5120, 4 * 5120
     init_std = 0.02
-    device = torch.device("cuda")
+    device = torch.device(MX_DEVICE)
 
     # reference bf16 MoE
-    ref_model = MoE(model_args, dim, hidden_dim).to(torch.bfloat16).cuda()
+    ref_model = MoE(model_args, dim, hidden_dim).to(torch.bfloat16).to(MX_DEVICE)
     torch.manual_seed(1)
     ref_model.init_weights(init_std, device)
 

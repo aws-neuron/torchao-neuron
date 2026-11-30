@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
@@ -647,6 +649,8 @@ class MXTensor(TorchAOBaseTensor):
         assert mxfp8_dim0_cast_kernel_choice in (
             MXFP8Dim0CastKernelChoice.TRITON,
             MXFP8Dim0CastKernelChoice.TORCH,
+            MXFP8Dim0CastKernelChoice.NEURON_MLIR,
+            MXFP8Dim0CastKernelChoice.NEURON_NKI,
         ), (
             f"unsupported kernel choice for mxfp8_dim0_cast_kernel_choice: {mxfp8_dim0_cast_kernel_choice}"
         )
@@ -659,7 +663,25 @@ class MXTensor(TorchAOBaseTensor):
             or kernel_preference == KernelPreference.EMULATED
         ):
             scale_e8m0_biased, data_lp = to_mx(
-                data_hp, elem_dtype, block_size, scaling_mode, is_swizzled_scales
+                data_hp,
+                elem_dtype,
+                block_size,
+                scaling_mode,
+                is_swizzled_scales,
+            )
+        elif mxfp8_dim0_cast_kernel_choice == MXFP8Dim0CastKernelChoice.NEURON_MLIR:
+            # Neuron dim0 cast via the aten::quantize_mx op (last-dim quantize).
+            from torchao.prototype.mx_formats.kernels import neuron_mlir_to_mxfp8_dim0
+
+            data_lp, scale_e8m0_biased = neuron_mlir_to_mxfp8_dim0(
+                data_hp, block_size, elem_dtype, scaling_mode
+            )
+        elif mxfp8_dim0_cast_kernel_choice == MXFP8Dim0CastKernelChoice.NEURON_NKI:
+            # Neuron dim0 cast via the NKI quantize kernel in the logical layout.
+            from torchao.prototype.mx_formats.kernels import neuron_nki_to_mxfp8_dim0
+
+            data_lp, scale_e8m0_biased = neuron_nki_to_mxfp8_dim0(
+                data_hp, block_size, elem_dtype, scaling_mode
             )
         else:
             assert triton_kernel_supported, (
@@ -776,7 +798,8 @@ def _addmm_mx_dispatch(
 
     gemm_choice = _get_gemm_choice(a.kernel_preference, b.kernel_preference)
 
-    if gemm_choice == KernelPreference.AUTO:
+    # NEURON selects the fused MXFP8 linear (neuron_mxfp8.py); a plain MX gemm runs AUTO.
+    if gemm_choice in (KernelPreference.AUTO, KernelPreference.NEURON):
         # real MX gemm backed by torchao's CUTLASS kernels
         M, K, N = a.shape[0], a.shape[1], b.shape[1]
         assert a.qdata.is_contiguous()
@@ -784,17 +807,24 @@ def _addmm_mx_dispatch(
         assert a.block_size == 32, f"Invalid block size {a.block_size}"
         assert b.block_size == 32, f"Invalid block size {b.block_size}"
 
+        # Neuron's _scaled_mm takes raw (M, K/32) / (N, K/32) scales, not the
+        # cuBLAS swizzled layout.
+        on_neuron = a.qdata.device.type == "neuron"
+        assert not (on_neuron and (a.is_swizzled_scales or b.is_swizzled_scales)), (
+            "Neuron _scaled_mm takes raw (M, K/32) scales, not swizzled ones"
+        )
+
         if a.is_swizzled_scales:
             a_scale_block = a.scale
         else:
             a_scale = a.scale.view(M, K // a.block_size)
-            a_scale_block = maybe_dtensor_to_blocked(a_scale)
+            a_scale_block = a_scale if on_neuron else maybe_dtensor_to_blocked(a_scale)
 
         if b.is_swizzled_scales:
             b_scale_block = b.scale.t()
         else:
             b_scale = b.scale.t().view(N, K // b.block_size)
-            b_scale_block = maybe_dtensor_to_blocked(b_scale)
+            b_scale_block = b_scale if on_neuron else maybe_dtensor_to_blocked(b_scale)
 
         if a.elem_dtype == torch.float8_e4m3fn:
             assert b.elem_dtype == torch.float8_e4m3fn

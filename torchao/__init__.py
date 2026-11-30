@@ -1,3 +1,11 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# This source code is licensed under the BSD 3-Clause license found in the
+# LICENSE file in the root directory of this source tree.
+
 import logging
 import os
 import re
@@ -18,9 +26,13 @@ warnings.filterwarnings(
 from importlib.metadata import PackageNotFoundError, version
 
 try:
-    __version__ = version("torchao")
+    # Neuron builds publish the distribution as torchao-neuron (see setup.py).
+    __version__ = version("torchao-neuron")
 except PackageNotFoundError:
-    __version__ = "unknown"  # In case this logic breaks don't break the build
+    try:
+        __version__ = version("torchao")
+    except PackageNotFoundError:
+        __version__ = "unknown"  # In case this logic breaks don't break the build
 
 
 logger = logging.getLogger(__name__)
