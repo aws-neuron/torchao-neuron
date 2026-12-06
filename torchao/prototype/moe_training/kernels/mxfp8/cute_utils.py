@@ -37,13 +37,38 @@ def _missing_cutedsl_runtime_packages() -> list[str]:
     return missing
 
 
+def _cutedsl_modules_importable() -> bool:
+    """Check that the installed CuTeDSL provides every module these kernels use.
+
+    The packages can be installed at a version that lacks one of them (for
+    example, ``cutlass.base_dsl._mlir_helpers`` is not in every
+    nvidia-cutlass-dsl release). The kernels are then unavailable, and
+    importing this module must not fail.
+
+    Returns:
+        True if every module imports
+    """
+    try:
+        import cutlass  # noqa: F401
+        import cutlass.cute  # noqa: F401
+        from cutlass._mlir.dialects import llvm  # noqa: F401
+        from cutlass.base_dsl._mlir_helpers import arith  # noqa: F401
+        from cutlass.cutlass_dsl import T, dsl_user_op  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def _cutedsl_runtime_available() -> bool:
     """Check if all CuTeDSL runtime packages are available.
 
     Returns:
-        True if all required packages are installed
+        True if all required packages are installed and provide the
+        modules these kernels use
     """
-    return len(_missing_cutedsl_runtime_packages()) == 0
+    return (
+        len(_missing_cutedsl_runtime_packages()) == 0 and _cutedsl_modules_importable()
+    )
 
 
 if _cutedsl_runtime_available():
